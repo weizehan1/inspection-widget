@@ -95,7 +95,7 @@
 
 ### 构建
 
-**自动构建（GitHub Actions）**：推送源码到 `main` 后由 `.github/workflows/build.yml` 在 `windows-latest` 上用 MSBuild 构建 Release（含 **0 `CS2002` 与 0 编译警告门禁**）、运行 **508 条纯逻辑与集成测试 + 44 条 Windows 窗体实窗用例（按完整测试名集合精确差集，共 552 条）**，校验 `requireAdministrator` / `PerMonitorV2` 清单内嵌与 SHA-256，并留存全部构建与测试日志；推送 `v*` 标签且上述门禁通过后，校验标签版本一致性并幂等发布 GitHub Release（附单文件 exe 与 `.sha256`）——见 [build.yml](.github/workflows/build.yml)。
+**自动构建（GitHub Actions）**：推送源码到 `main` 后由 `.github/workflows/build.yml` 在 `windows-latest` 上用 MSBuild 构建 Release（含 **0 `CS2002` 与 0 编译警告门禁**）、运行 **525 条纯逻辑与集成测试 + 47 条 Windows 窗体实窗用例（按完整测试名集合精确差集，共 572 条）**，校验 `requireAdministrator` / `PerMonitorV2` 清单内嵌与 SHA-256，并留存全部构建与测试日志；推送 `v*` 标签且上述门禁通过后，校验标签版本一致性并幂等发布 GitHub Release（附单文件 exe 与 `.sha256`）——见 [build.yml](.github/workflows/build.yml)。
 
 **本地构建（Windows，正式版）**：Visual Studio 2022 勾选「.NET 桌面开发」工作负载与 .NET Framework 4.8 目标包，打开 `InspectionWidget.sln`，Release 配置生成。零第三方包，无需还原 NuGet。
 
@@ -109,7 +109,7 @@ bash build.sh
 
 ### 验证状态
 
-截至本次提交前，已在 macOS Mono 环境通过 **508 条纯逻辑与集成测试**（含 `R2` 与 `R3` 反例回归套件、4 阶段强杀恢复实验、并发修订冲突、ZIP 强一致流式导出与 fail-closed 身份校验）。显式加 `--windows-ui` 时，非 Windows 环境会报告 **44 条** Windows 窗体用例未执行并返回退出码 2（不计为通过）。MSBuild 单文件打包、**44 条** WinForms 实窗用例（共 552 条，CI 按完整测试名集合精确差集校验）、多显示器物理混合 DPI、系统高对比度/减少动画观感、DPAPI 与管理员窗口抓图需在 GitHub Actions Windows CI 与 Windows 物理真机验收。
+截至本次提交前，已在 macOS Mono 环境通过 **525 条纯逻辑与集成测试**（含 `R2`–`R6` 反例回归套件、4 阶段强杀恢复实验、旧账本迁移顺序/阻断恢复、并发修订与 `Ownership` 内容冲突、ZIP 强一致流式导出与 fail-closed 身份校验）。显式加 `--windows-ui` 时，非 Windows 环境会报告 **47 条** Windows 窗体用例未执行并返回退出码 2（不计为通过）。MSBuild 单文件打包、**47 条** WinForms 实窗用例（共 572 条，CI 按完整测试名集合精确差集校验）、多显示器物理混合 DPI、系统高对比度/减少动画观感、DPAPI 与管理员窗口抓图需在 GitHub Actions Windows CI 与 Windows 物理真机验收。
 
 ### 目录结构
 
@@ -132,7 +132,7 @@ bash build.sh
 
 | 版本 | 日期 | 说明 |
 | --- | --- | --- |
-| v2.0.0 | 2026-12-21 | 企业级正式版（含轮次 3 终极收口整改）：彻底根治轮次 2 复审全部 7P0 + 6P1 + 3P2 反例：① 不可变 `CaptureRequest` / `CaptureOperationRequest`、失败重试不退回另存、取消后重建归档旧活动项；② 外来路径从 `SavedPaths` 与目录打开集合彻底剥离、`CaptureRecord.RoundId` 分轮、写前预检 progress.json ≤ 1 MiB 与填全 `FileIdentity`；③ 统一稳定设备 ID、共享顺序游标（预告与自动推进一致）、自动粘贴忙检前置与窗口句柄/剪贴板序列号复核；④ 全路径固定锁序加锁（含按根目录隔离元数据目录）、区分不存在与损坏、锁内修订并发合并防抹除；⑤ 彻底删除 `MainForm` 绕回普通 `ScreenshotSaver` 后门、持久化 `FrozenItems` 冻结索引（双重启后操作 B 绝不解除 A 冻结）、恢复拒删非受管路径、`.iw-withdrawn` Windows 用户专属 ACL、严禁后台改共享 `InspectionPlan`；⑥ 身份读取 100% fail-closed（绝不返回 `Success=True` 配 `FileIdentity=null`）；⑦ ZIP 预览清单强一致流式导出（任一项变动即中止、绝不静默缩水）、全异常安全、替换失败保旧包；⑧ 修复单列切换、动态 DPI、`SettingsForm` 异步保存锁定编辑与关闭、`Esc` 优先取消 `Waiting`、`Ctrl+Z` 强绑定 `(CaptureId, Revision)`、动效与高对比度及 `VectorIcons` 接入设置导航；⑨ CI 门禁升级为 0 `CS2002`、0 警告及精确测试名集合差集校验（508 逻辑 + 44 Windows 实窗 = 552 条）。详见 [docs/v2-upgrade-report.md](docs/v2-upgrade-report.md)。 |
+| v2.0.0 | 2026-12-21 | 企业级正式版（含轮次 3 终极收口整改）：彻底根治轮次 2 复审全部 7P0 + 6P1 + 3P2 反例：① 不可变 `CaptureRequest` / `CaptureOperationRequest`、失败重试不退回另存、取消后重建归档旧活动项；② 外来路径从 `SavedPaths` 与目录打开集合彻底剥离、`CaptureRecord.RoundId` 分轮、写前预检 progress.json ≤ 1 MiB 与填全 `FileIdentity`；③ 统一稳定设备 ID、共享顺序游标（预告与自动推进一致）、自动粘贴忙检前置与窗口句柄/剪贴板序列号复核；④ 全路径固定锁序加锁（含按根目录隔离元数据目录）、区分不存在与损坏、锁内修订并发合并防抹除；⑤ 彻底删除 `MainForm` 绕回普通 `ScreenshotSaver` 后门、持久化 `FrozenItems` 冻结索引（双重启后操作 B 绝不解除 A 冻结）、恢复拒删非受管路径、`.iw-withdrawn` Windows 用户专属 ACL、严禁后台改共享 `InspectionPlan`；⑥ 身份读取 100% fail-closed（绝不返回 `Success=True` 配 `FileIdentity=null`）；⑦ ZIP 预览清单强一致流式导出（任一项变动即中止、绝不静默缩水）、全异常安全、替换失败保旧包；⑧ 修复单列切换、动态 DPI、`SettingsForm` 异步保存锁定编辑与关闭、`Esc` 优先取消 `Waiting`、`Ctrl+Z` 强绑定 `(CaptureId, Revision)`、动效与高对比度及 `VectorIcons` 接入设置导航；⑨ CI 门禁升级为 0 `CS2002`、0 警告及精确测试名集合差集校验（525 逻辑 + 47 Windows 实窗 = 572 条）；轮次 6 封口旧账本 `roots/default` 迁移顺序与持久阻断标记、预检跨日缺轮次显式拒绝、同修订 `Ownership` 等核心字段冲突检测与「重新加载最新进度」入口。详见 [docs/v2-upgrade-report.md](docs/v2-upgrade-report.md)。 |
 | v1.2.2 | 2026-11-19 | 全链路稳定性、安全与交互加固：修复 `HookManager` 消息队列预建、按会话超时校验及延迟收尾并发竞态；过滤同进程/隐藏/Cloaked 窗口并将抓图格式统一为 `Format32bppRgb`，`TargetHighlightOverlay` 启用分层穿透去闪烁；`HotkeySpec` 拦截 `Ctrl+V` 等保留快捷键、设置/模态期解除全局热键、扩展粘贴模拟扫描码及擦除 DPAPI 临时明文字节；硬化 `InspectionFileTransferService` 重叠目录拒绝、符号链接跳过、SHA-256 同内容跳过/不同内容 `-1` 顺延与原子拷贝；修复设置页 `AutoScrollMinSize` 同步布局、编辑网格越界、主面板关闭取消复位、并发释放、`InspectionPlan` 删除与改名分离及 `ErrorLog` 2 MiB 轮转；自动化测试扩展至 **467 条逻辑/集成 + 32 条 Windows UI（共 499 条）**。 |
 | v1.2.1 | 2026-11-19 | 右键取消选窗完善与体验优化：`HookManager` 成对吞掉 `WM_RBUTTONDOWN`/`WM_RBUTTONUP` 彻底防止取消时弹出目标窗口菜单；将计划计入延后至截图并保存成功后，右键/Esc/超时取消或抓图失败均不改变今日未点设备条数；新增选窗悬停目标窗口镂空高亮框、设备区直显「待点 N 台」、空闲态设备行右键菜单与 `↑/↓` 键盘切换、以及设备行控件与 `ToolTip` 复用优化；测试扩展至 454 条逻辑/集成 + 29 条 Windows UI（共 483 条）。 |
 | v1.2.0 | 2026-11-18 | 性能优化、界面精简与效率功能：修复设置页「存储与显示」切页卡顿（双缓冲 + 页面布局尺寸缓存 + 切页挂起）；精简主面板与设置窗口冗余说明与防御性文案；新增凭据自定义全局快捷键一键复制并模拟 `Ctrl+V` 粘贴；新增内外网联动「从 U盘同步」（配置 U盘根目录并从当日日期文件夹增量同步到外网截图目录）；v2.0 起已移除旧版文件导入按钮以聚焦巡检主流程；测试扩展至 452 条逻辑/集成 + 27 条 Windows UI（共 479 条）。 |
@@ -241,7 +241,7 @@ Config file location: `%LocalAppData%\InspectionWidget\config.json` by default; 
 
 ### Build
 
-**Automatic builds (GitHub Actions)**: pushing source to `main` triggers `.github/workflows/build.yml`, which builds Release with MSBuild on `windows-latest` (enforcing **0 `CS2002` and 0 compiler warnings**), runs **508 logic/integration tests + 44 Windows Forms UI tests (exact test-name set diff, 552 total)**, verifies the embedded `requireAdministrator` / `PerMonitorV2` manifest and SHA-256, and retains full build/test logs even on failure. Pushing a `v*` tag after checks pass verifies tag/binary version consistency and publishes a GitHub Release with the single-file exe and `.sha256` — see [build.yml](.github/workflows/build.yml).
+**Automatic builds (GitHub Actions)**: pushing source to `main` triggers `.github/workflows/build.yml`, which builds Release with MSBuild on `windows-latest` (enforcing **0 `CS2002` and 0 compiler warnings**), runs **525 logic/integration tests + 47 Windows Forms UI tests (exact test-name set diff, 572 total)**, verifies the embedded `requireAdministrator` / `PerMonitorV2` manifest and SHA-256, and retains full build/test logs even on failure. Pushing a `v*` tag after checks pass verifies tag/binary version consistency and publishes a GitHub Release with the single-file exe and `.sha256` — see [build.yml](.github/workflows/build.yml).
 
 **Local build (Windows, official)**: Visual Studio 2022 with the ".NET desktop development" workload and the .NET Framework 4.8 targeting pack; open `InspectionWidget.sln` and build the Release configuration. Zero third-party packages, no NuGet restore needed.
 
@@ -255,7 +255,7 @@ The script restores `assets/app.ico` from `assets/app.ico.base64.txt` when neede
 
 ### Verification status
 
-Before release tagging, **508 pure-logic and integration tests** pass under macOS Mono (including R2/R3 counterexample suites, 4-stage kill recovery, concurrent revision conflict protection, strict-manifest streaming ZIP export, and fail-closed file identity checks). On non-Windows systems, `--windows-ui` reports the **44** UI cases as unexecuted and exits with code 2 (not counted as passed). The MSBuild single-file build, **44** WinForms UI control tests (552 total, verified by exact test-name set diff in CI), physical multi-monitor DPI/work-area scaling, cross-user DPAPI, real clipboard/tray behavior, browser launch and elevated-window capture require GitHub Actions `windows-latest` CI and Windows runtime verification.
+Before release tagging, **525 pure-logic and integration tests** pass under macOS Mono (including R2–R6 counterexample suites, 4-stage kill recovery, strict legacy ledger migration order with persistent blocking, concurrent revision and ownership content conflict protection, strict-manifest streaming ZIP export, and fail-closed file identity checks). On non-Windows systems, `--windows-ui` reports the **47** UI cases as unexecuted and exits with code 2 (not counted as passed). The MSBuild single-file build, **47** WinForms UI control tests (572 total, verified by exact test-name set diff in CI), physical multi-monitor DPI/work-area scaling, cross-user DPAPI, real clipboard/tray behavior, browser launch and elevated-window capture require GitHub Actions `windows-latest` CI and Windows runtime verification.
 
 ### Project layout
 

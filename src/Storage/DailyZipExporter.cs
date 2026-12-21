@@ -204,6 +204,17 @@ namespace InspectionWidget.Storage
                     return preview;
                 }
 
+                if (txStore != null)
+                {
+                    string migBlockErr;
+                    if (txStore.IsLegacyMigrationBlocked(out migBlockErr))
+                    {
+                        preview.Error = migBlockErr;
+                        preview.CanExport = false;
+                        return preview;
+                    }
+                }
+
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (records != null)
                 {
@@ -387,6 +398,17 @@ namespace InspectionWidget.Storage
                         result.Cancelled = true;
                         result.Error = "已取消打包。";
                         return result;
+                    }
+
+                    if (txStore != null)
+                    {
+                        string migBlockErr;
+                        if (txStore.IsLegacyMigrationBlocked(out migBlockErr))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = migBlockErr;
+                            return result;
+                        }
                     }
 
                     // 锁内重载最新状态，逐项核对预览清单（绝不允许静默少打！）

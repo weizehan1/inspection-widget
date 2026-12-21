@@ -23,6 +23,7 @@ namespace InspectionWidget.Planning
         private bool _showVisitedOverride;
         private string _progressProtectError;
         private string _progressSaveError;
+        private bool _progressHasConflict;
         private string _migrationWarning;
         private string _v1BackupPath;
         private bool _pendingRolloverUiRefresh;
@@ -183,8 +184,10 @@ namespace InspectionWidget.Planning
 
             if (snap.Date.Date != date.Date)
             {
+                if (string.IsNullOrWhiteSpace(roundId))
+                    return "缺少巡检轮次标识（RoundId），已拒绝跨日写前预检。";
                 snap.Date = date.Date;
-                snap.RoundId = !string.IsNullOrWhiteSpace(roundId) ? roundId : _plan.RoundId;
+                snap.RoundId = roundId;
                 snap.VisitedDevices = new List<string>();
                 snap.SavedPaths = new List<string>();
                 snap.CaptureRecords = new List<CaptureRecord>();
@@ -305,9 +308,11 @@ namespace InspectionWidget.Planning
                 if (_progressStore.TrySave(snapshot, out error))
                 {
                     _progressSaveError = null;
+                    _progressHasConflict = false;
                     return true;
                 }
                 _progressSaveError = error ?? "写入巡检进度失败。";
+                _progressHasConflict = false;
                 error = _progressSaveError;
                 return false;
             }
@@ -373,6 +378,7 @@ namespace InspectionWidget.Planning
                     {
                         error = "巡检日期已在其他会话切换，请刷新后再操作。";
                         _progressSaveError = error;
+                        _progressHasConflict = true;
                         return false;
                     }
                     if (diskSnap.Date.Date == requestDate.Date)
@@ -383,6 +389,7 @@ namespace InspectionWidget.Planning
                         {
                             error = "巡检轮次已在其他会话重置或切换，请刷新后再操作。";
                             _progressSaveError = error;
+                            _progressHasConflict = true;
                             return false;
                         }
                         baseSnap = diskSnap;
@@ -461,11 +468,13 @@ namespace InspectionWidget.Planning
                 if (_progressStore.TrySave(baseSnap, out error))
                 {
                     _progressSaveError = null;
+                    _progressHasConflict = false;
                     UpdatePreflightBaseSnapshot(baseSnap);
                     savedSnapshot = baseSnap;
                     return true;
                 }
                 _progressSaveError = error ?? "写入巡检进度失败。";
+                _progressHasConflict = false;
                 error = _progressSaveError;
                 return false;
             }
@@ -525,6 +534,7 @@ namespace InspectionWidget.Planning
                 {
                     error = "巡检轮次已在其他会话重置或切换，请刷新后再操作。";
                     _progressSaveError = error;
+                    _progressHasConflict = true;
                     return false;
                 }
                 int prevDiskRev = diskSnap != null && diskSnap.Date.Date == _plan.Date.Date ? Math.Max(0, diskSnap.Revision) : 0;
@@ -659,6 +669,11 @@ namespace InspectionWidget.Planning
             get { return !string.IsNullOrEmpty(_progressProtectError); }
         }
 
+        public bool IsProgressConflict
+        {
+            get { return !IsProgressProtected && _progressHasConflict && !string.IsNullOrEmpty(_progressSaveError); }
+        }
+
         public string ProgressError
         {
             get { return _progressProtectError ?? _progressSaveError; }
@@ -712,6 +727,7 @@ namespace InspectionWidget.Planning
 
             _progressProtectError = null;
             _progressSaveError = null;
+            _progressHasConflict = false;
             _showVisitedOverride = false;
             _plan.ResetRound();
             _plan.ReconcileDevices(_config != null ? _config.Devices : null);
@@ -1015,6 +1031,7 @@ namespace InspectionWidget.Planning
             {
                 _progressProtectError = null;
                 _progressSaveError = null;
+                _progressHasConflict = false;
                 _plan.EnsureCurrentDay();
                 return true;
             }
@@ -1032,6 +1049,7 @@ namespace InspectionWidget.Planning
             {
                 _progressProtectError = null;
                 _progressSaveError = null;
+                _progressHasConflict = false;
                 if (isRetry)
                 {
                     _plan.ResetRound();
@@ -1109,6 +1127,7 @@ namespace InspectionWidget.Planning
             {
                 _progressProtectError = null;
                 _progressSaveError = null;
+                _progressHasConflict = false;
                 _plan.ReconcileDevices(_config != null ? _config.Devices : null);
                 _plan.EnsureCurrentDay();
                 UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
@@ -1122,6 +1141,7 @@ namespace InspectionWidget.Planning
                 // 有效的昨日进度不属于损坏：正常进入今日新轮，不开启写保护。
                 _progressProtectError = null;
                 _progressSaveError = null;
+                _progressHasConflict = false;
                 if (isRetry)
                 {
                     _plan.ResetRound();
@@ -1263,9 +1283,42 @@ namespace InspectionWidget.Planning
                 if (ca == null || cb == null) return false;
                 if (!string.Equals(ca.CaptureId, cb.CaptureId, StringComparison.Ordinal)
                     || ca.Status != cb.Status
+                    || ca.Ownership != cb.Ownership
                     || ca.Revision != cb.Revision
+                    || ca.IsStaged != cb.IsStaged
+                    || ca.LengthBytes != cb.LengthBytes
                     || !string.Equals(ca.DeviceId ?? string.Empty, cb.DeviceId ?? string.Empty, StringComparison.Ordinal)
-                    || !string.Equals(ca.Sha256Hex ?? string.Empty, cb.Sha256Hex ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                    || !string.Equals(ca.DeviceName ?? string.Empty, cb.DeviceName ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(ca.OperationId ?? string.Empty, cb.OperationId ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(ca.RelativePath ?? string.Empty, cb.RelativePath ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(ca.FileIdentity ?? string.Empty, cb.FileIdentity ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(ca.Sha256Hex ?? string.Empty, cb.Sha256Hex ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(ca.PreviousCaptureId ?? string.Empty, cb.PreviousCaptureId ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(ca.WithdrawnBackupRelativePath ?? string.Empty, cb.WithdrawnBackupRelativePath ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(ca.RoundId ?? string.Empty, cb.RoundId ?? string.Empty, StringComparison.Ordinal))
+                    return false;
+            }
+            if (!AreDictionariesEqualIgnoreCase(a.LatestCaptureByDevice, b.LatestCaptureByDevice))
+                return false;
+            if (!AreDictionariesEqualIgnoreCase(a.DeviceIds, b.DeviceIds))
+                return false;
+            return true;
+        }
+
+        private static bool AreDictionariesEqualIgnoreCase(
+            Dictionary<string, string> a,
+            Dictionary<string, string> b)
+        {
+            int ca = a != null ? a.Count : 0;
+            int cb = b != null ? b.Count : 0;
+            if (ca != cb) return false;
+            if (ca == 0) return true;
+            foreach (KeyValuePair<string, string> kv in a)
+            {
+                string other;
+                if (!b.TryGetValue(kv.Key, out other))
+                    return false;
+                if (!string.Equals(kv.Value ?? string.Empty, other ?? string.Empty, StringComparison.Ordinal))
                     return false;
             }
             return true;
@@ -1344,6 +1397,7 @@ namespace InspectionWidget.Planning
                         {
                             error = "巡检日期已在其他会话切换，请刷新后再操作。";
                             _progressSaveError = error;
+                            _progressHasConflict = true;
                             return false;
                         }
                         if (diskSnap.Date.Date == workPlan.Date.Date)
@@ -1355,6 +1409,7 @@ namespace InspectionWidget.Planning
                             {
                                 error = "巡检轮次已在其他会话重置或切换，请刷新后再操作。";
                                 _progressSaveError = error;
+                                _progressHasConflict = true;
                                 return false;
                             }
                             bool needMerge = !diffRound && (
@@ -1405,6 +1460,7 @@ namespace InspectionWidget.Planning
                 if (_progressStore.TrySave(nextSnap, out error))
                 {
                     _progressSaveError = null;
+                    _progressHasConflict = false;
                     _plan.ApplyAuthoritativeSnapshot(nextSnap);
                     UpdatePreflightBaseSnapshot(nextSnap);
                     if (notifyInvalidatedOnSuccess)
@@ -1414,6 +1470,7 @@ namespace InspectionWidget.Planning
                     return true;
                 }
                 _progressSaveError = error ?? "写入巡检进度失败。";
+                _progressHasConflict = false;
                 error = _progressSaveError;
                 return false;
             }
@@ -1463,6 +1520,7 @@ namespace InspectionWidget.Planning
                         {
                             error = "巡检日期已在其他会话切换，已拒绝用旧快照覆盖，请重载最新进度。";
                             _progressSaveError = error;
+                            _progressHasConflict = true;
                             return;
                         }
                         if (diskSnap.Date.Date == snapshot.Date.Date)
@@ -1474,6 +1532,7 @@ namespace InspectionWidget.Planning
                             {
                                 error = "巡检轮次已在其他会话重置或切换，已拒绝用旧快照覆盖，请重载最新进度。";
                                 _progressSaveError = error;
+                                _progressHasConflict = true;
                                 return;
                             }
                             bool revBehind = diskSnap.Revision > snapshot.Revision;
@@ -1484,6 +1543,7 @@ namespace InspectionWidget.Planning
                             {
                                 error = "检测到磁盘进度已更新（修订 " + snapshot.Revision + " → " + diskSnap.Revision + "），已拒绝用旧快照覆盖，请重载最新进度。";
                                 _progressSaveError = error;
+                                _progressHasConflict = true;
                                 return;
                             }
                         }
@@ -1493,11 +1553,13 @@ namespace InspectionWidget.Planning
                 if (_progressStore.TrySave(snapshot, out error))
                 {
                     _progressSaveError = null;
+                    _progressHasConflict = false;
                     UpdatePreflightBaseSnapshot(snapshot);
                 }
                 else
                 {
                     _progressSaveError = error ?? "写入巡检进度失败。";
+                    _progressHasConflict = false;
                     error = _progressSaveError;
                 }
             }

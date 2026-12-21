@@ -55,6 +55,7 @@ namespace InspectionWidget.Tests
             Round3CounterexampleTests.RunAll();
             Round4CounterexampleTests.RunAll();
             Round5CounterexampleTests.RunAll();
+            Round6CounterexampleTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)

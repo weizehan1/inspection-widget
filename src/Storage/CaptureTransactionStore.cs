@@ -47,6 +47,9 @@ namespace InspectionWidget.Storage
         /// <summary>测试故障注入点：阶段名为 after-temp / after-prepared / after-replace / after-image-applied / after-ownership / after-progress / after-move。</summary>
         public Action<string> FaultInjector { get; set; }
 
+        /// <summary>旧账本迁移故障注入点：after-journal-read / before-target-save / after-target-save-before-source-cleanup / before-recovery / before-ledger-migrate / before-clear-block。</summary>
+        public Action<string> MigrationFaultInjector { get; set; }
+
         /// <summary>可选 PNG 复解码验证器（默认为验证 PNG 签名与 System.Drawing 解码）。</summary>
         public Func<byte[], bool> ImageBytesVerifier { get; set; }
 
@@ -191,6 +194,19 @@ namespace InspectionWidget.Storage
                     string stateErr = validateStateUnderLock();
                     if (!string.IsNullOrEmpty(stateErr))
                         return new CaptureCommitResult { Success = false, Error = stateErr };
+                }
+
+                // 若存在未完成的旧账本迁移阻断，阻止覆盖写入
+                if (checkDoc.LegacyMigrationBlocked)
+                {
+                    return new CaptureCommitResult
+                    {
+                        Success = false,
+                        FrozenForReview = true,
+                        FullPath = fullPath,
+                        RelativePath = relativePath.Replace('\\', '/'),
+                        Error = FormatLegacyMigrationBlockError(checkDoc)
+                    };
                 }
 
                 // 若同目标存在未处理的 NeedsReview 冻结事务或持久化冻结记录，阻止覆盖写入
@@ -560,6 +576,25 @@ namespace InspectionWidget.Storage
             return RecoverPendingTransactions(Path.GetDirectoryName(_journal.JournalPath), out warnings);
         }
 
+        /// <summary>查询当前目标根是否存在持久化的旧账本迁移阻断标记（fail-closed）。</summary>
+        public bool IsLegacyMigrationBlocked(out string reason)
+        {
+            reason = null;
+            CaptureTxJournalDoc doc;
+            string loadErr;
+            if (!_journal.TryLoad(out doc, out loadErr))
+            {
+                reason = string.IsNullOrEmpty(loadErr) ? "事务日志不可读或已冻结" : loadErr;
+                return true;
+            }
+            if (doc.LegacyMigrationBlocked)
+            {
+                reason = FormatLegacyMigrationBlockError(doc);
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>查询当前是否存在针对指定路径或 CaptureId 的持久化冻结记录（供打包/界面校验）。</summary>
         public bool IsFrozenFor(string rootPath, string relativePath, string captureId, out string error)
         {
@@ -567,10 +602,15 @@ namespace InspectionWidget.Storage
             CaptureTxJournalDoc doc;
             if (!_journal.TryLoad(out doc, out error))
                 return true;
+            if (doc.LegacyMigrationBlocked)
+            {
+                error = FormatLegacyMigrationBlockError(doc);
+                return true;
+            }
             return CaptureTransactionJournal.IsFrozenFor(doc, rootPath, relativePath, captureId);
         }
 
-        /// <summary>双重保险：同时校验持久化冻结清单与任何未终结事务（Prepared/ImageApplied/OwnershipRegistered/ProgressCommitted/NeedsReview）。</summary>
+        /// <summary>双重保险：同时校验旧账本迁移阻断、持久化冻结清单与任何未终结事务（Prepared/ImageApplied/OwnershipRegistered/ProgressCommitted/NeedsReview）。</summary>
         public bool HasPendingOrFrozenFor(string rootPath, string relativePath, string captureId, out string reason)
         {
             reason = null;
@@ -579,6 +619,11 @@ namespace InspectionWidget.Storage
             if (!_journal.TryLoad(out doc, out loadErr))
             {
                 reason = string.IsNullOrEmpty(loadErr) ? "事务日志不可读或已冻结" : loadErr;
+                return true;
+            }
+            if (doc.LegacyMigrationBlocked)
+            {
+                reason = FormatLegacyMigrationBlockError(doc);
                 return true;
             }
             if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, relativePath, captureId))
@@ -593,6 +638,244 @@ namespace InspectionWidget.Storage
                 return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// 严格顺序的旧账本（roots/default）迁移与恢复入口（P0）：
+        /// 1) 锁内先完整读取并校验 roots/default 事务日志，并把匹配目标根的条目原子迁入目标日志（迁移期间持久化 legacyMigrationBlocked）；
+        /// 2) 立即在目标根执行崩溃恢复（RecoverLocked），固化冻结项；
+        /// 3) 仅在旧日志读取/迁移/清理及目标根恢复全部成功后，才迁移经核验的归属凭证；
+        /// 4) 任意环节失败/独占占用/损坏/中断均严禁迁移凭证，并在目标根持久保留 legacyMigrationBlocked 阻断导出；
+        /// 5) 故障解除后再次调用可幂等完成迁移、恢复冻结、迁移凭证并清除阻断标记。
+        /// </summary>
+        public List<string> MigrateLegacyDefaultArtifacts(
+            string defaultDir,
+            string targetRootPath,
+            OwnedFileVerifier targetVerifier,
+            InspectionWidget.Credentials.ICredentialProtector protector)
+        {
+            return MigrateLegacyDefaultArtifacts(defaultDir, targetRootPath, targetVerifier, protector, MigrationFaultInjector);
+        }
+
+        public List<string> MigrateLegacyDefaultArtifacts(
+            string defaultDir,
+            string targetRootPath,
+            OwnedFileVerifier targetVerifier,
+            InspectionWidget.Credentials.ICredentialProtector protector,
+            Action<string> migrationFaultInjector)
+        {
+            var warnings = new List<string>();
+            if (string.IsNullOrWhiteSpace(targetRootPath))
+                return warnings;
+
+            string targetMetaDir = Path.GetDirectoryName(_journal.JournalPath);
+            bool hasDefaultDir = !string.IsNullOrWhiteSpace(defaultDir) && Directory.Exists(defaultDir);
+            if (hasDefaultDir && string.Equals(
+                CaptureDirectoryLock.NormalizeScopeKey(defaultDir),
+                CaptureDirectoryLock.NormalizeScopeKey(targetMetaDir),
+                StringComparison.Ordinal))
+            {
+                return warnings;
+            }
+
+            // 无历史默认目录时，仅当目标日志存在未决迁移阻断时才进入收尾/阻断校验
+            if (!hasDefaultDir)
+            {
+                string checkErr;
+                CaptureTxJournalDoc checkDoc;
+                if (!_journal.TryLoad(out checkDoc, out checkErr))
+                {
+                    warnings.Add(checkErr ?? "事务日志不可读或已冻结。");
+                    return warnings;
+                }
+                if (!checkDoc.LegacyMigrationBlocked)
+                    return warnings;
+            }
+
+            var lockPaths = hasDefaultDir
+                ? new[] { defaultDir, targetRootPath, targetMetaDir, SharedProgressLockDirectory }
+                : new[] { targetRootPath, targetMetaDir, SharedProgressLockDirectory };
+
+            CaptureDirectoryLock dirLock;
+            string lockErr;
+            if (!CaptureDirectoryLock.TryAcquireAll(lockPaths, LockTimeout, out dirLock, out lockErr))
+            {
+                _journal.Freeze("无法获取旧账本迁移锁（已冻结防误导出）：" + lockErr);
+                warnings.Add("历史默认账本迁移提示：" + lockErr);
+                return warnings;
+            }
+
+            using (dirLock)
+            {
+                CaptureTxJournalDoc dstDoc = null;
+                string dstLoadErr;
+                if (!_journal.TryLoad(out dstDoc, out dstLoadErr))
+                {
+                    warnings.Add("历史默认账本迁移提示：" + (dstLoadErr ?? "目标事务日志损坏或已冻结。"));
+                    return warnings;
+                }
+
+                string defaultJournal = hasDefaultDir ? Path.Combine(defaultDir, "capture-tx.journal.json") : null;
+                string defaultLedger = hasDefaultDir ? Path.Combine(defaultDir, "ownership.ledger.dat") : null;
+                bool hasDefaultJournal = !string.IsNullOrEmpty(defaultJournal) && File.Exists(defaultJournal);
+                bool hasDefaultLedger = !string.IsNullOrEmpty(defaultLedger) && File.Exists(defaultLedger);
+                bool journalSavedToTarget = !hasDefaultJournal;
+                bool hadWork = dstDoc.LegacyMigrationBlocked || hasDefaultJournal || hasDefaultLedger;
+                if (!hadWork)
+                    return warnings;
+
+                try
+                {
+                    // 步骤 1：必须先在锁内完整读取并校验旧事务日志，成功前严禁触碰归属凭证！
+                    if (hasDefaultJournal)
+                    {
+                        var sourceJournal = new CaptureTransactionJournal(defaultJournal, new AtomicConfigWriter(), _inspector);
+                        CaptureTxJournalDoc srcDoc;
+                        string srcErr;
+                        if (!sourceJournal.TryLoad(out srcDoc, out srcErr))
+                        {
+                            string blockMsg = "旧账本事务日志读取或校验失败：" + (srcErr ?? "未知错误");
+                            TryPersistLegacyMigrationBlockLocked(dstDoc, true, blockMsg);
+                            warnings.Add("历史默认事务日志迁移提示：" + blockMsg);
+                            return warnings;
+                        }
+                        if (migrationFaultInjector != null)
+                            migrationFaultInjector("after-journal-read");
+
+                        string normRoot = CaptureDirectoryLock.NormalizeScopeKey(targetRootPath);
+                        var moveEntries = new List<CaptureTxJournalEntry>();
+                        var moveFrozen = new List<CaptureFrozenItem>();
+                        var moveWithdrawn = new List<CaptureWithdrawnItem>();
+                        CollectScopedItems(srcDoc, normRoot, moveEntries, moveFrozen, moveWithdrawn);
+
+                        int totalMove = moveEntries.Count + moveFrozen.Count + moveWithdrawn.Count;
+                        if (totalMove > 0)
+                        {
+                            MergeScopedItemsInto(dstDoc, moveEntries, moveFrozen, moveWithdrawn);
+                            dstDoc.LegacyMigrationBlocked = true;
+                            dstDoc.LegacyMigrationSourceUnreadable = false;
+                            dstDoc.LegacyMigrationBlockedReason = "旧账本迁移进行中，等待恢复与归属凭证迁移完成。";
+                            if (migrationFaultInjector != null)
+                                migrationFaultInjector("before-target-save");
+
+                            string saveErr;
+                            if (!_journal.TrySave(dstDoc, out saveErr))
+                            {
+                                string blockMsg = "写入目标事务日志失败：" + (saveErr ?? "未知错误");
+                                TryPersistLegacyMigrationBlockLocked(dstDoc, true, blockMsg);
+                                warnings.Add("历史默认事务日志迁移提示：" + blockMsg);
+                                return warnings;
+                            }
+                            journalSavedToTarget = true;
+
+                            if (migrationFaultInjector != null)
+                                migrationFaultInjector("after-target-save-before-source-cleanup");
+
+                            string cleanErr;
+                            if (!RemoveScopedItemsFromSource(sourceJournal, defaultJournal, srcDoc, normRoot, out cleanErr))
+                            {
+                                string blockMsg = "清理已迁移的旧事务日志失败：" + (cleanErr ?? "未知错误");
+                                TryPersistLegacyMigrationBlockLocked(dstDoc, false, blockMsg);
+                                warnings.Add("历史默认事务日志迁移提示：" + blockMsg);
+                                return warnings;
+                            }
+                        }
+                        else
+                        {
+                            // 旧日志可读且不含当前根条目；若此前曾因旧日志不可读而阻断，现在确认安全
+                            journalSavedToTarget = true;
+                            dstDoc.LegacyMigrationSourceUnreadable = false;
+                            int remaining = CountAllItems(srcDoc);
+                            if (remaining == 0)
+                                TryDeleteQuietly(defaultJournal);
+                        }
+                    }
+
+                    // 若此前旧事务日志不可读，且现在源日志已消失（从未成功读取迁入），保持 fail-closed 阻断！
+                    if (dstDoc.LegacyMigrationSourceUnreadable)
+                    {
+                        string blockMsg = string.IsNullOrEmpty(dstDoc.LegacyMigrationBlockedReason)
+                            ? "此前旧账本事务日志不可读且尚未完成迁入，保持阻断导出。"
+                            : dstDoc.LegacyMigrationBlockedReason;
+                        TryPersistLegacyMigrationBlockLocked(dstDoc, true, blockMsg);
+                        warnings.Add("历史默认事务日志迁移提示：" + blockMsg);
+                        return warnings;
+                    }
+
+                    // 步骤 2：在目标根完成事务恢复（固化冻结项），失败则严禁迁入凭证！
+                    if (migrationFaultInjector != null)
+                        migrationFaultInjector("before-recovery");
+
+                    List<string> recWarnings;
+                    bool corrupted;
+                    _recovery.RecoverLocked(out recWarnings, out corrupted);
+                    if (recWarnings != null && recWarnings.Count > 0)
+                        warnings.AddRange(recWarnings);
+                    if (corrupted)
+                    {
+                        string blockMsg = "目标事务日志恢复失败或已损坏，已阻止迁移归属凭证。";
+                        TryPersistLegacyMigrationBlockLocked(null, false, blockMsg);
+                        warnings.Add(blockMsg);
+                        return warnings;
+                    }
+
+                    // 步骤 3：仅在旧日志迁移与目标根恢复全部成功后，才允许迁入经核验的归属凭证！
+                    if (hasDefaultLedger)
+                    {
+                        if (targetVerifier == null)
+                        {
+                            string blockMsg = "缺少目标归属验证器，无法完成旧账本凭证迁移。";
+                            TryPersistLegacyMigrationBlockLocked(null, false, blockMsg);
+                            warnings.Add(blockMsg);
+                            return warnings;
+                        }
+                        if (migrationFaultInjector != null)
+                            migrationFaultInjector("before-ledger-migrate");
+
+                        var sourceVerifier = new OwnedFileVerifier(defaultLedger, protector);
+                        int skipped;
+                        string migErr;
+                        targetVerifier.MigrateVerifiedEntriesFrom(sourceVerifier, targetRootPath, out skipped, out migErr);
+                        if (!string.IsNullOrEmpty(migErr))
+                        {
+                            string blockMsg = "历史默认账本迁移失败：" + migErr;
+                            TryPersistLegacyMigrationBlockLocked(null, false, blockMsg);
+                            warnings.Add(blockMsg);
+                            return warnings;
+                        }
+                    }
+
+                    // 步骤 4：全部成功后才清除持久化迁移阻断标记（保留全部 FrozenItems 与 NeedsReview 项）
+                    CaptureTxJournalDoc finalDoc;
+                    string finalLoadErr;
+                    if (!_journal.TryLoad(out finalDoc, out finalLoadErr))
+                    {
+                        warnings.Add("历史默认账本迁移提示：" + (finalLoadErr ?? "无法重载目标事务日志以清除阻断标记。"));
+                        return warnings;
+                    }
+                    if (finalDoc.LegacyMigrationBlocked || finalDoc.LegacyMigrationSourceUnreadable)
+                    {
+                        if (migrationFaultInjector != null)
+                            migrationFaultInjector("before-clear-block");
+                        finalDoc.LegacyMigrationBlocked = false;
+                        finalDoc.LegacyMigrationSourceUnreadable = false;
+                        finalDoc.LegacyMigrationBlockedReason = null;
+                        string clearErr;
+                        if (!_journal.TrySave(finalDoc, out clearErr))
+                        {
+                            _journal.Freeze("清除旧账本迁移阻断标记失败：" + (clearErr ?? "未知错误"));
+                            warnings.Add("清除旧账本迁移阻断标记失败：" + (clearErr ?? "未知错误"));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    string msg = "旧账本迁移中断：" + ex.Message;
+                    TryPersistLegacyMigrationBlockLocked(dstDoc, !journalSavedToTarget, msg);
+                    warnings.Add(msg);
+                }
+            }
+            return warnings;
         }
 
         /// <summary>从历史 roots/default 孤立事务日志安全迁移严格归属当前根目录的记录（不触碰其他根）。</summary>
@@ -610,13 +893,53 @@ namespace InspectionWidget.Storage
             var sourceJournal = new CaptureTransactionJournal(sourceJournalPath, new AtomicConfigWriter(), _inspector);
             CaptureTxJournalDoc srcDoc;
             if (!sourceJournal.TryLoad(out srcDoc, out error))
+            {
+                TryPersistLegacyMigrationBlock(targetRootPath, true, "旧账本事务日志读取或校验失败：" + (error ?? "未知错误"));
                 return 0;
+            }
 
             string normRoot = CaptureDirectoryLock.NormalizeScopeKey(targetRootPath);
             var moveEntries = new List<CaptureTxJournalEntry>();
             var moveFrozen = new List<CaptureFrozenItem>();
             var moveWithdrawn = new List<CaptureWithdrawnItem>();
+            CollectScopedItems(srcDoc, normRoot, moveEntries, moveFrozen, moveWithdrawn);
 
+            int total = moveEntries.Count + moveFrozen.Count + moveWithdrawn.Count;
+            if (total == 0)
+                return 0;
+
+            CaptureDirectoryLock dirLock;
+            CaptureTxJournalDoc dstDoc;
+            bool frozen;
+            if (!TryEnterLockedTransaction(targetRootPath, out dirLock, out dstDoc, out error, out frozen))
+            {
+                _journal.Freeze("旧账本迁移加锁失败（已冻结防误导出）：" + error);
+                return 0;
+            }
+
+            using (dirLock)
+            {
+                MergeScopedItemsInto(dstDoc, moveEntries, moveFrozen, moveWithdrawn);
+                if (!_journal.TrySave(dstDoc, out error))
+                {
+                    TryPersistLegacyMigrationBlockLocked(dstDoc, true, "保存迁移后的目标事务日志失败：" + (error ?? "未知错误"));
+                    return 0;
+                }
+            }
+
+            string cleanErr;
+            if (!RemoveScopedItemsFromSource(sourceJournal, sourceJournalPath, srcDoc, normRoot, out cleanErr))
+                error = cleanErr;
+            return total;
+        }
+
+        private static void CollectScopedItems(
+            CaptureTxJournalDoc srcDoc,
+            string normRoot,
+            List<CaptureTxJournalEntry> moveEntries,
+            List<CaptureFrozenItem> moveFrozen,
+            List<CaptureWithdrawnItem> moveWithdrawn)
+        {
             if (srcDoc.Entries != null)
             {
                 for (int i = 0; i < srcDoc.Entries.Count; i++)
@@ -644,54 +967,62 @@ namespace InspectionWidget.Storage
                         moveWithdrawn.Add(w);
                 }
             }
+        }
 
-            int total = moveEntries.Count + moveFrozen.Count + moveWithdrawn.Count;
-            if (total == 0)
-                return 0;
+        private static void MergeScopedItemsInto(
+            CaptureTxJournalDoc dstDoc,
+            List<CaptureTxJournalEntry> moveEntries,
+            List<CaptureFrozenItem> moveFrozen,
+            List<CaptureWithdrawnItem> moveWithdrawn)
+        {
+            if (dstDoc.Entries == null) dstDoc.Entries = new List<CaptureTxJournalEntry>();
+            if (dstDoc.FrozenItems == null) dstDoc.FrozenItems = new List<CaptureFrozenItem>();
+            if (dstDoc.WithdrawnItems == null) dstDoc.WithdrawnItems = new List<CaptureWithdrawnItem>();
 
-            CaptureDirectoryLock dirLock;
-            CaptureTxJournalDoc dstDoc;
-            bool frozen;
-            if (!TryEnterLockedTransaction(targetRootPath, out dirLock, out dstDoc, out error, out frozen))
-                return 0;
-
-            using (dirLock)
+            for (int i = 0; i < moveEntries.Count; i++)
             {
-                if (dstDoc.Entries == null) dstDoc.Entries = new List<CaptureTxJournalEntry>();
-                if (dstDoc.FrozenItems == null) dstDoc.FrozenItems = new List<CaptureFrozenItem>();
-                if (dstDoc.WithdrawnItems == null) dstDoc.WithdrawnItems = new List<CaptureWithdrawnItem>();
-
-                for (int i = 0; i < moveEntries.Count; i++)
-                {
-                    CaptureTxJournalEntry e = moveEntries[i];
-                    if (!dstDoc.Entries.Exists(delegate(CaptureTxJournalEntry x) { return x != null && string.Equals(x.TxId, e.TxId, StringComparison.Ordinal); }))
-                        dstDoc.Entries.Add(e);
-                }
-                for (int i = 0; i < moveFrozen.Count; i++)
-                {
-                    CaptureFrozenItem f = moveFrozen[i];
-                    if (!dstDoc.FrozenItems.Exists(delegate(CaptureFrozenItem x)
-                        {
-                            return x != null
-                                && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(x.RootPath), CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), StringComparison.Ordinal)
-                                && string.Equals(x.RelativePath, f.RelativePath, StringComparison.OrdinalIgnoreCase);
-                        }))
-                        dstDoc.FrozenItems.Add(f);
-                }
-                for (int i = 0; i < moveWithdrawn.Count; i++)
-                {
-                    CaptureWithdrawnItem w = moveWithdrawn[i];
-                    if (!dstDoc.WithdrawnItems.Exists(delegate(CaptureWithdrawnItem x)
-                        {
-                            return x != null && string.Equals(x.CaptureId, w.CaptureId, StringComparison.Ordinal);
-                        }))
-                        dstDoc.WithdrawnItems.Add(w);
-                }
-
-                if (!_journal.TrySave(dstDoc, out error))
-                    return 0;
+                CaptureTxJournalEntry e = moveEntries[i];
+                if (!dstDoc.Entries.Exists(delegate(CaptureTxJournalEntry x) { return x != null && string.Equals(x.TxId, e.TxId, StringComparison.Ordinal); }))
+                    dstDoc.Entries.Add(e);
             }
+            for (int i = 0; i < moveFrozen.Count; i++)
+            {
+                CaptureFrozenItem f = moveFrozen[i];
+                if (!dstDoc.FrozenItems.Exists(delegate(CaptureFrozenItem x)
+                    {
+                        return x != null
+                            && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(x.RootPath), CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), StringComparison.Ordinal)
+                            && string.Equals(x.RelativePath, f.RelativePath, StringComparison.OrdinalIgnoreCase);
+                    }))
+                    dstDoc.FrozenItems.Add(f);
+            }
+            for (int i = 0; i < moveWithdrawn.Count; i++)
+            {
+                CaptureWithdrawnItem w = moveWithdrawn[i];
+                if (!dstDoc.WithdrawnItems.Exists(delegate(CaptureWithdrawnItem x)
+                    {
+                        return x != null && string.Equals(x.CaptureId, w.CaptureId, StringComparison.Ordinal);
+                    }))
+                    dstDoc.WithdrawnItems.Add(w);
+            }
+        }
 
+        private static int CountAllItems(CaptureTxJournalDoc doc)
+        {
+            if (doc == null) return 0;
+            return (doc.Entries != null ? doc.Entries.Count : 0)
+                + (doc.FrozenItems != null ? doc.FrozenItems.Count : 0)
+                + (doc.WithdrawnItems != null ? doc.WithdrawnItems.Count : 0);
+        }
+
+        private static bool RemoveScopedItemsFromSource(
+            CaptureTransactionJournal sourceJournal,
+            string sourceJournalPath,
+            CaptureTxJournalDoc srcDoc,
+            string normRoot,
+            out string error)
+        {
+            error = null;
             if (srcDoc.Entries != null)
                 srcDoc.Entries.RemoveAll(delegate(CaptureTxJournalEntry e) { return e != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal); });
             if (srcDoc.FrozenItems != null)
@@ -699,14 +1030,73 @@ namespace InspectionWidget.Storage
             if (srcDoc.WithdrawnItems != null)
                 srcDoc.WithdrawnItems.RemoveAll(delegate(CaptureWithdrawnItem w) { return w != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal); });
 
-            int remaining = (srcDoc.Entries != null ? srcDoc.Entries.Count : 0)
-                + (srcDoc.FrozenItems != null ? srcDoc.FrozenItems.Count : 0)
-                + (srcDoc.WithdrawnItems != null ? srcDoc.WithdrawnItems.Count : 0);
-            if (remaining == 0)
-                TryDeleteQuietly(sourceJournalPath);
-            else
-                sourceJournal.TrySave(srcDoc, out error);
-            return total;
+            if (CountAllItems(srcDoc) == 0)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(sourceJournalPath) && File.Exists(sourceJournalPath))
+                        File.Delete(sourceJournalPath);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+            return sourceJournal.TrySave(srcDoc, out error);
+        }
+
+        private static string FormatLegacyMigrationBlockError(CaptureTxJournalDoc doc)
+        {
+            string reason = doc != null ? doc.LegacyMigrationBlockedReason : null;
+            return string.IsNullOrEmpty(reason)
+                ? "旧账本迁移未完成（blocked），已阻止导出或修改。"
+                : ("旧账本迁移未完成（blocked）：" + reason);
+        }
+
+        private void TryPersistLegacyMigrationBlock(string targetRootPath, bool sourceUnreadable, string reason)
+        {
+            CaptureDirectoryLock dirLock;
+            string lockErr;
+            string metaDir = Path.GetDirectoryName(_journal.JournalPath);
+            if (!CaptureDirectoryLock.TryAcquireAll(new[] { targetRootPath, metaDir, SharedProgressLockDirectory }, LockTimeout, out dirLock, out lockErr))
+            {
+                _journal.Freeze("旧账本迁移失败且无法加锁写入阻断标记：" + reason + "；" + lockErr);
+                return;
+            }
+            using (dirLock)
+            {
+                TryPersistLegacyMigrationBlockLocked(null, sourceUnreadable, reason);
+            }
+        }
+
+        private void TryPersistLegacyMigrationBlockLocked(
+            CaptureTxJournalDoc dstDoc,
+            bool sourceUnreadable,
+            string reason)
+        {
+            if (dstDoc == null)
+            {
+                string loadErr;
+                if (!_journal.TryLoad(out dstDoc, out loadErr))
+                {
+                    _journal.Freeze("旧账本迁移失败且目标事务日志不可读：" + reason + "；" + loadErr);
+                    return;
+                }
+            }
+            if (dstDoc.Entries == null) dstDoc.Entries = new List<CaptureTxJournalEntry>();
+            if (dstDoc.FrozenItems == null) dstDoc.FrozenItems = new List<CaptureFrozenItem>();
+            if (dstDoc.WithdrawnItems == null) dstDoc.WithdrawnItems = new List<CaptureWithdrawnItem>();
+            dstDoc.LegacyMigrationBlocked = true;
+            if (sourceUnreadable)
+                dstDoc.LegacyMigrationSourceUnreadable = true;
+            dstDoc.LegacyMigrationBlockedReason = string.IsNullOrWhiteSpace(reason)
+                ? "旧账本迁移未完成（blocked），已阻止导出。"
+                : reason;
+            string saveErr;
+            if (!_journal.TrySave(dstDoc, out saveErr))
+                _journal.Freeze("写入旧账本迁移阻断标记失败：" + (saveErr ?? "未知错误"));
         }
 
         /// <summary>读取当前持久化冻结清单。</summary>
@@ -834,6 +1224,11 @@ namespace InspectionWidget.Storage
 
             using (dirLock)
             {
+                if (doc.LegacyMigrationBlocked)
+                {
+                    error = FormatLegacyMigrationBlockError(doc);
+                    return false;
+                }
                 if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, record.RelativePath, record.CaptureId))
                 {
                     error = "该文件存在未解决的冻结事务，已拒绝撤回，请先人工核对。";
@@ -1037,6 +1432,11 @@ namespace InspectionWidget.Storage
 
             using (dirLock)
             {
+                if (doc.LegacyMigrationBlocked)
+                {
+                    error = FormatLegacyMigrationBlockError(doc);
+                    return false;
+                }
                 if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, record.RelativePath, record.CaptureId))
                 {
                     error = "该文件存在未解决的冻结事务，已拒绝恢复，请先人工核对。";

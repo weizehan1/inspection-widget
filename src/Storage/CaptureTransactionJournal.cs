@@ -169,6 +169,18 @@ namespace InspectionWidget.Storage
         /// <summary>独立持久化撤回恢复索引：不随 128 条日志滑动窗口裁剪丢失，仅在原位恢复成功后移除。</summary>
         [DataMember(Name = "withdrawnItems", EmitDefaultValue = false)]
         public List<CaptureWithdrawnItem> WithdrawnItems { get; set; }
+
+        /// <summary>旧账本（roots/default）迁移未完成阻断标记：为 true 时持久拒绝导出、覆盖、撤回与恢复。</summary>
+        [DataMember(Name = "legacyMigrationBlocked", EmitDefaultValue = false)]
+        public bool LegacyMigrationBlocked { get; set; }
+
+        /// <summary>旧账本事务日志此前不可读/损坏标记：未成功完整读取并迁移前不得因源日志消失而自动解除阻断。</summary>
+        [DataMember(Name = "legacyMigrationSourceUnreadable", EmitDefaultValue = false)]
+        public bool LegacyMigrationSourceUnreadable { get; set; }
+
+        /// <summary>旧账本迁移阻断原因（仅供界面提示与诊断）。</summary>
+        [DataMember(Name = "legacyMigrationBlockedReason", EmitDefaultValue = false)]
+        public string LegacyMigrationBlockedReason { get; set; }
     }
 
     /// <summary>

@@ -1502,7 +1502,7 @@ namespace InspectionWidget
             Size toggleSz = TextMetrics.MeasureLongestButtonSize(
                 new[] { "已开启", "已关闭" }, Font11, metrics, true);
             Size recoverySz = TextMetrics.MeasureLongestButtonSize(
-                new[] { "恢复进度", "重试保存" }, Font11, metrics, true);
+                new[] { "恢复进度", "重试保存", "重新加载最新进度" }, Font11, metrics, true);
             Size progressSz = TextMetrics.MeasureSingleLine("已点过", Font12);
             string countText = _planCountLabel != null ? _planCountLabel.Text : "0 / 0";
             Size countSz = TextMetrics.MeasureSingleLine(countText, Font18BoldMono);
@@ -1573,9 +1573,9 @@ namespace InspectionWidget
 
             if (hasRoot)
             {
-                string migWarn = TryMigrateLegacyDefaultArtifacts(appDataDir, isolatedDir, rootPath, txProtector);
-                if (!string.IsNullOrEmpty(migWarn))
-                    warnings.Add(migWarn);
+                List<string> migWarnings = TryMigrateLegacyDefaultArtifacts(appDataDir, isolatedDir, rootPath, txProtector);
+                if (migWarnings != null && migWarnings.Count > 0)
+                    warnings.AddRange(migWarnings);
             }
 
             if (_session != null)
@@ -1602,44 +1602,22 @@ namespace InspectionWidget
             return warnings;
         }
 
-        private string TryMigrateLegacyDefaultArtifacts(
+        private List<string> TryMigrateLegacyDefaultArtifacts(
             string appDataDir,
             string targetIsolatedDir,
             string targetRootPath,
             ICredentialProtector protector)
         {
             string defaultDir = Path.Combine(appDataDir, "roots", "default");
-            if (!Directory.Exists(defaultDir))
-                return null;
-            if (string.Equals(
-                CaptureDirectoryLock.NormalizeScopeKey(defaultDir),
-                CaptureDirectoryLock.NormalizeScopeKey(targetIsolatedDir),
-                StringComparison.Ordinal))
+            if (Directory.Exists(defaultDir)
+                && string.Equals(
+                    CaptureDirectoryLock.NormalizeScopeKey(defaultDir),
+                    CaptureDirectoryLock.NormalizeScopeKey(targetIsolatedDir),
+                    StringComparison.Ordinal))
             {
-                return null;
+                return new List<string>();
             }
-
-            string warn = null;
-            string defaultLedger = Path.Combine(defaultDir, "ownership.ledger.dat");
-            if (File.Exists(defaultLedger))
-            {
-                var sourceVerifier = new OwnedFileVerifier(defaultLedger, protector);
-                int skipped;
-                string migErr;
-                _ownedVerifier.MigrateVerifiedEntriesFrom(sourceVerifier, targetRootPath, out skipped, out migErr);
-                if (!string.IsNullOrEmpty(migErr))
-                    warn = "历史默认账本迁移提示：" + migErr;
-            }
-
-            string defaultJournal = Path.Combine(defaultDir, "capture-tx.journal.json");
-            if (File.Exists(defaultJournal))
-            {
-                string jErr;
-                _txStore.MigrateScopedItemsFrom(defaultJournal, targetRootPath, out jErr);
-                if (!string.IsNullOrEmpty(jErr))
-                    warn = string.IsNullOrEmpty(warn) ? ("历史默认事务日志迁移提示：" + jErr) : (warn + "；" + jErr);
-            }
-            return warn;
+            return _txStore.MigrateLegacyDefaultArtifacts(defaultDir, targetRootPath, _ownedVerifier, protector);
         }
 
         private void InvalidateTransientCaptureState()
@@ -2540,7 +2518,9 @@ namespace InspectionWidget
             if (_planRecoveryButton != null)
             {
                 _planRecoveryButton.Visible = _session.HasProgressError;
-                _planRecoveryButton.Text = _session.IsProgressProtected ? "恢复进度" : "重试保存";
+                _planRecoveryButton.Text = _session.IsProgressProtected
+                    ? "恢复进度"
+                    : (_session.IsProgressConflict ? "重新加载最新进度" : "重试保存");
                 _rootToolTip.SetToolTip(_planRecoveryButton, _session.ProgressError ?? string.Empty);
             }
             RefreshFocusTaskCard();
@@ -3938,6 +3918,22 @@ namespace InspectionWidget
             string err;
             if (!_session.IsProgressProtected)
             {
+                if (_session.IsProgressConflict)
+                {
+                    if (_session.RetryLoadProgress(out err))
+                    {
+                        RefreshConfigState();
+                        ApplyHeightAnchored();
+                        ShowSuccessFeedback("已重新加载最新巡检进度");
+                    }
+                    else
+                    {
+                        RebuildPlanCard();
+                        ApplyHeightAnchored();
+                        ShowProgressErrorFeedback();
+                    }
+                    return;
+                }
                 if (_session.RetrySaveProgress(out err))
                 {
                     RebuildPlanCard();
@@ -6201,7 +6197,9 @@ namespace InspectionWidget
                 return;
             string prefix = _session.IsProgressProtected
                 ? "进度读取失败（已保护原文件，点「恢复进度」处理）："
-                : "进度落盘失败（点「重试保存」重试）：";
+                : (_session.IsProgressConflict
+                    ? "进度冲突（点「重新加载最新进度」同步）："
+                    : "进度落盘失败（点「重试保存」重试）：");
             ShowPersistentFeedback(prefix + _session.ProgressError, ErrorColor);
         }
 
