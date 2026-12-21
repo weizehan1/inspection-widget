@@ -42,6 +42,14 @@ namespace InspectionWidget
             _protector = protector;
             _uiScaleFactor = uiScaleFactor;
             UiTheme.UseFontScale(_uiScaleFactor);
+            DpiChanged += delegate(object sender, DpiChangedEventArgs e)
+            {
+                if (e.DeviceDpiOld > 0 && e.DeviceDpiNew > 0 && e.DeviceDpiOld != e.DeviceDpiNew)
+                {
+                    double factor = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+                    UiTheme.ScaleLayout(this, factor);
+                }
+            };
 
             Text = "导入配置预览";
             Font = UiTheme.BodyFont;

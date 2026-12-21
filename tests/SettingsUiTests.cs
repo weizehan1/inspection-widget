@@ -16,7 +16,7 @@ namespace InspectionWidget.Tests
     /// </summary>
     public static class SettingsUiTests
     {
-        public const int CaseCount = 21;
+        public const int CaseCount = 24;
 
         public static void RunAll()
         {
@@ -590,6 +590,107 @@ namespace InspectionWidget.Tests
                     var panels = (Panel[])env.Field(env.Form, "_groupPanels");
                     Assert.True(panels[3].Visible);
                     Assert.False(panels[0].Visible);
+                }
+            });
+
+            TestRunner.Run("UI：设备关联选择器支持绑定/解绑并实时提示失效绑定", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    var draft = (SettingsDraft)env.Field(env.Form, "_draft");
+                    draft.QuickLinks.Add(new QuickLinkEntry { Id = "ql-ui-1", Title = "网管", Url = "https://nms.example.com", Enabled = true });
+                    draft.Credentials.Add(new CredentialDraft { Id = "cr-ui-1", Title = "值班账号", OriginalSecret = "enc" });
+                    env.Invoke(env.Form, "RefreshBindingSelector");
+
+                    var linkCombo = (ComboBox)env.Field(env.Form, "_bindingLinkCombo");
+                    var credCombo = (ComboBox)env.Field(env.Form, "_bindingCredCombo");
+                    var clearBtn = (Button)env.Field(env.Form, "_bindingClearButton");
+                    var warnLbl = (Label)env.Field(env.Form, "_bindingWarningLabel");
+                    Assert.True(linkCombo.Items.Count >= 2);
+                    Assert.True(credCombo.Items.Count >= 2);
+                    Assert.True(clearBtn.Height >= 32);
+
+                    linkCombo.SelectedIndex = 1;
+                    credCombo.SelectedIndex = 1;
+                    Application.DoEvents();
+                    Assert.Equal(1, draft.DeviceBindings.Count);
+                    Assert.Equal("ql-ui-1", draft.DeviceBindings[0].LinkedQuickLinkId);
+                    Assert.Equal("cr-ui-1", draft.DeviceBindings[0].LinkedCredentialId);
+
+                    // 模拟被删链接 → 必须出现失效绑定警告
+                    draft.QuickLinks.Clear();
+                    env.Invoke(env.Form, "RefreshBindingSelector");
+                    Assert.True(warnLbl.Visible && warnLbl.Text.Contains("失效绑定"), "应显示失效绑定提示");
+
+                    clearBtn.PerformClick();
+                    Application.DoEvents();
+                    Assert.Equal(0, draft.DeviceBindings.Count);
+                    Assert.False(warnLbl.Visible);
+                }
+            });
+
+            TestRunner.Run("UI：存储与显示页显式提供隐私模式与减少动效开关并往返保存", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var storagePage = (InspectionWidget.Presentation.Settings.StoragePage)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage.PrivacyModeCheckBox);
+                    Assert.NotNull(storagePage.ReduceMotionCheckBox);
+                    storagePage.PrivacyModeCheckBox.Checked = true;
+                    storagePage.ReduceMotionCheckBox.Checked = true;
+                    Application.DoEvents();
+
+                    bool applied = (bool)env.Invoke(env.Form, "ApplyInternal", false);
+                    Assert.True(applied, env.FeedbackText());
+                    AppConfig saved = env.Load().Config;
+                    Assert.True(saved.PrivacyMode);
+                    Assert.True(saved.ReduceMotion);
+                }
+            });
+
+            TestRunner.Run("UI：异步应用设置（FreezeSnapshot 后台落盘）不阻塞 UI 消息泵且完成后刷新", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw_slow_ui_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    var paths = new ConfigPaths { AuthoritativePath = Path.Combine(dir, "config.json"), IsFallback = false };
+                    var cfg = AppConfig.CreateDefault();
+                    var store = new ConfigStore(paths, delegate(string d)
+                    {
+                        System.Threading.Thread.Sleep(600);
+                        return true;
+                    });
+                    store.Save(cfg);
+                    using (var form = new SettingsForm(cfg, store, new FakeProtector(), 1.0))
+                    {
+                        form.Show();
+                        Application.DoEvents();
+                        bool completed = false;
+                        form.ApplyCompleted += delegate { completed = true; };
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        form.BeginApplyAsync(false);
+                        long callMs = sw.ElapsedMilliseconds;
+                        Assert.True(callMs < 250, "BeginApplyAsync 应立即返回不阻塞 UI 线程，实际耗时 " + callMs + "ms");
+                        Assert.True(form.IsApplying);
+
+                        int pumps = 0;
+                        while (!completed && sw.ElapsedMilliseconds < 5000)
+                        {
+                            Application.DoEvents();
+                            pumps++;
+                            System.Threading.Thread.Sleep(15);
+                        }
+                        Assert.True(completed, "异步保存应在超时前完成");
+                        Assert.True(pumps > 5, "保存期间 UI 消息泵应持续响应");
+                        Assert.False(form.IsApplying);
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
                 }
             });
         }

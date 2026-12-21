@@ -90,27 +90,36 @@ namespace InspectionWidget.Tests
                         Ownership = CaptureOwnershipKind.Owned
                     });
 
-                    string zipPath = Path.Combine(root, "out", "today.zip");
-                    DailyZipExportResult res = DailyZipExporter.ExportVerifiedManifest(
-                        root, records, verifier, clock.Now.Date, zipPath);
-                    Assert.True(res.Success, res.Error);
-                    Assert.Equal(1, res.IncludedFileCount);
-                    Assert.True(res.SkippedCount >= 3);
-                    Assert.True(File.Exists(zipPath));
+                    string outDir = Path.Combine(Path.GetTempPath(), "iw_zip_out_" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(outDir);
+                    try
+                    {
+                        // 输出落入源根目录内必须被拒绝
+                        string insideZip = Path.Combine(root, "out", "inside.zip");
+                        DailyZipExportResult insideRes = DailyZipExporter.ExportVerifiedManifest(
+                            root, records, verifier, clock.Now.Date, insideZip);
+                        Assert.False(insideRes.Success);
 
-                    // 验证 PKZIP 文件头魔数与内容不含 config.json / error.log / .iw-withdrawn
-                    byte[] zipBytes = File.ReadAllBytes(zipPath);
-                    Assert.True(zipBytes.Length > 22);
-                    Assert.Equal((byte)'P', zipBytes[0]);
-                    Assert.Equal((byte)'K', zipBytes[1]);
-                    Assert.Equal((byte)3, zipBytes[2]);
-                    Assert.Equal((byte)4, zipBytes[3]);
-                    string asciiDump = Encoding.UTF8.GetString(zipBytes);
-                    Assert.True(asciiDump.Contains("核心A.png"));
-                    Assert.False(asciiDump.Contains("config.json"));
-                    Assert.False(asciiDump.Contains("error.log"));
-                    Assert.False(asciiDump.Contains(".iw-withdrawn"));
-                    Assert.Equal(0, Directory.GetFiles(Path.Combine(root, "out"), "*.tmp").Length);
+                        string zipPath = Path.Combine(outDir, "today.zip");
+                        DailyZipExportResult res = DailyZipExporter.ExportVerifiedManifest(
+                            root, records, verifier, clock.Now.Date, zipPath);
+                        Assert.True(res.Success, res.Error);
+                        Assert.Equal(1, res.IncludedFileCount);
+                        Assert.True(res.SkippedCount >= 3);
+                        Assert.True(File.Exists(zipPath));
+
+                        // 独立读取器逐条校验 CRC32 与条目清单
+                        List<ZipEntrySummary> entries;
+                        string verifyErr;
+                        Assert.True(DailyZipExporter.VerifyZipArchive(zipPath, out entries, out verifyErr), verifyErr);
+                        Assert.Equal(1, entries.Count);
+                        Assert.True(entries[0].EntryName.EndsWith("核心A.png", StringComparison.Ordinal));
+                        Assert.Equal(0, Directory.GetFiles(outDir, "*.tmp").Length);
+                    }
+                    finally
+                    {
+                        try { Directory.Delete(outDir, true); } catch { }
+                    }
                 }
                 finally
                 {
@@ -175,18 +184,29 @@ namespace InspectionWidget.Tests
                 }
             });
 
-            TestRunner.Run("矢量图标：全部 11 种图标在 16/20/24/32 尺寸无异常绘制", () =>
+            TestRunner.Run("矢量图标：全部图标在 16/20/24/32 尺寸绘制非空像素且无异常", () =>
             {
                 int[] sizes = { 16, 20, 24, 32 };
                 VectorIconKind[] kinds = (VectorIconKind[])Enum.GetValues(typeof(VectorIconKind));
                 for (int s = 0; s < sizes.Length; s++)
                 {
-                    using (var bmp = new Bitmap(sizes[s], sizes[s], PixelFormat.Format32bppArgb))
-                    using (var g = Graphics.FromImage(bmp))
+                    for (int k = 0; k < kinds.Length; k++)
                     {
-                        for (int k = 0; k < kinds.Length; k++)
+                        using (var bmp = new Bitmap(sizes[s], sizes[s], PixelFormat.Format32bppArgb))
+                        using (var g = Graphics.FromImage(bmp))
                         {
+                            g.Clear(Color.Transparent);
                             VectorIcons.Draw(g, kinds[k], new Rectangle(0, 0, sizes[s], sizes[s]), UiTheme.AccentColor);
+                            int nonEmpty = 0;
+                            for (int y = 0; y < sizes[s]; y++)
+                            {
+                                for (int x = 0; x < sizes[s]; x++)
+                                {
+                                    if (bmp.GetPixel(x, y).A > 0)
+                                        nonEmpty++;
+                                }
+                            }
+                            Assert.True(nonEmpty > 0, "图标 " + kinds[k] + " 在 " + sizes[s] + "px 下绘制结果为空像素");
                         }
                     }
                 }

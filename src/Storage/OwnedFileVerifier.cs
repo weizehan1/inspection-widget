@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -35,6 +36,9 @@ namespace InspectionWidget.Storage
         [DataMember(Name = "sha256")]
         public string Sha256Hex { get; set; }
 
+        [DataMember(Name = "fileIdentity", EmitDefaultValue = false)]
+        public string FileIdentity { get; set; }
+
         [DataMember(Name = "recordedUtc")]
         public DateTime RecordedUtc { get; set; }
     }
@@ -50,30 +54,55 @@ namespace InspectionWidget.Storage
     }
 
     /// <summary>
-    /// 受保护归属凭证校验器：
-    /// 将本工具创建的截图归属记录独立存放于专用用户目录，并以当前用户 DPAPI（可注入测试替身）加密保护。
-    /// 绑定 (根目录, 设备 ID, 日期, 相对路径, 长度, SHA-256)，防止手动修改 progress.json 伪造覆盖/删除权限。
+    /// 受保护归属凭证校验器（P0-06）：
+    /// - 生产环境强制启用真实 DPAPI 保护器，严禁为空或静默降级；
+    /// - 解密失败、索引损坏或属性读取异常一律 fail-closed 拒绝覆盖/移动/导出；
+    /// - 每次锁内读取实时校验磁盘最新索引，绝不使用陈旧跨进程缓存；
+    /// - 基于已打开文件句柄确认最终规范路径、卷序列号、文件索引 ID、硬链接数（>1 拒绝）、
+    ///   重解析点、有效 PNG 解码与 SHA-256。
     /// </summary>
     public sealed class OwnedFileVerifier
     {
         private readonly string _ledgerPath;
         private readonly ICredentialProtector _protector;
         private readonly AtomicConfigWriter _writer;
+        private readonly IFileIdentityInspector _inspector;
         private readonly object _gate = new object();
-        private OwnershipLedgerDocument _cached;
+
+        public static OwnedFileVerifier CreateProduction(string ledgerPath)
+        {
+            return new OwnedFileVerifier(ledgerPath, new DpapiProtector(), new AtomicConfigWriter(), PlatformFileIdentityInspector.Instance);
+        }
 
         public OwnedFileVerifier(string ledgerPath, ICredentialProtector protector)
-            : this(ledgerPath, protector, new AtomicConfigWriter())
+            : this(ledgerPath, protector, new AtomicConfigWriter(), PlatformFileIdentityInspector.Instance)
+        {
+        }
+
+        public OwnedFileVerifier(string ledgerPath, ICredentialProtector protector, IFileIdentityInspector inspector)
+            : this(ledgerPath, protector, new AtomicConfigWriter(), inspector)
         {
         }
 
         internal OwnedFileVerifier(string ledgerPath, ICredentialProtector protector, AtomicConfigWriter writer)
+            : this(ledgerPath, protector, writer, PlatformFileIdentityInspector.Instance)
+        {
+        }
+
+        internal OwnedFileVerifier(
+            string ledgerPath,
+            ICredentialProtector protector,
+            AtomicConfigWriter writer,
+            IFileIdentityInspector inspector)
         {
             if (string.IsNullOrWhiteSpace(ledgerPath))
                 throw new ArgumentException("归属索引路径不能为空。", "ledgerPath");
-            _ledgerPath = ledgerPath;
+            if (protector == null)
+                throw new ArgumentNullException("protector", "归属验证器必须启用保护器（生产使用 DPAPI），严禁为空降级。");
+            _ledgerPath = Path.GetFullPath(ledgerPath);
             _protector = protector;
             _writer = writer ?? new AtomicConfigWriter();
+            _inspector = inspector ?? PlatformFileIdentityInspector.Instance;
         }
 
         public string LedgerPath
@@ -81,7 +110,12 @@ namespace InspectionWidget.Storage
             get { return _ledgerPath; }
         }
 
-        /// <summary>严格校验相对路径安全性（拒绝穿越、盘符根、ADS、空段）。</summary>
+        public IFileIdentityInspector Inspector
+        {
+            get { return _inspector; }
+        }
+
+        /// <summary>严格校验相对路径安全性（拒绝穿越、盘符根、ADS、空段、控制字符）。</summary>
         public static bool IsSafeRelativePath(string relativePath)
         {
             if (string.IsNullOrWhiteSpace(relativePath))
@@ -94,7 +128,6 @@ namespace InspectionWidget.Storage
             // 拒绝 NTFS 备用数据流 (ADS) 与盘符前缀
             if (relativePath.IndexOf(':') >= 0)
                 return false;
-            // 拒绝控制字符
             for (int i = 0; i < relativePath.Length; i++)
             {
                 if (char.IsControl(relativePath[i]))
@@ -110,8 +143,18 @@ namespace InspectionWidget.Storage
             return true;
         }
 
-        /// <summary>将相对路径安全解析至根目录内，并拒绝符号链接/目录联接点。</summary>
         public static bool TryResolveSafePath(string rootPath, string relativePath, out string fullPath, out string error)
+        {
+            return TryResolveSafePath(rootPath, relativePath, PlatformFileIdentityInspector.Instance, out fullPath, out error);
+        }
+
+        /// <summary>将相对路径安全解析至根目录内，并严格拒绝符号链接/目录联接点（属性异常 fail-closed）。</summary>
+        public static bool TryResolveSafePath(
+            string rootPath,
+            string relativePath,
+            IFileIdentityInspector inspector,
+            out string fullPath,
+            out string error)
         {
             fullPath = null;
             error = null;
@@ -138,9 +181,11 @@ namespace InspectionWidget.Storage
                     error = "目标路径超出允许根目录边界。";
                     return false;
                 }
-                if (HasReparsePointInPath(rootNorm, combined))
+                IFileIdentityInspector insp = inspector ?? PlatformFileIdentityInspector.Instance;
+                string reparseErr;
+                if (!insp.TryCheckPathNoReparse(rootNorm, combined, out reparseErr))
                 {
-                    error = "检测到符号链接或目录联接点，已拒绝操作。";
+                    error = reparseErr ?? "检测到重解析点或无法确认路径属性，已拒绝操作。";
                     return false;
                 }
                 fullPath = combined;
@@ -163,7 +208,26 @@ namespace InspectionWidget.Storage
             string sha256Hex,
             out string error)
         {
+            return RegisterOwnedFile(captureId, rootPath, deviceId, date, relativePath, lengthBytes, sha256Hex, null, out error);
+        }
+
+        public bool RegisterOwnedFile(
+            string captureId,
+            string rootPath,
+            string deviceId,
+            DateTime date,
+            string relativePath,
+            long lengthBytes,
+            string sha256Hex,
+            string fileIdentity,
+            out string error)
+        {
             error = null;
+            if (string.IsNullOrWhiteSpace(captureId))
+            {
+                error = "归属编号 CaptureId 为空，拒绝登记。";
+                return false;
+            }
             if (!IsSafeRelativePath(relativePath))
             {
                 error = "相对路径不安全，未登记归属。";
@@ -172,13 +236,12 @@ namespace InspectionWidget.Storage
             lock (_gate)
             {
                 OwnershipLedgerDocument doc;
-                if (!TryLoadLocked(out doc, out error))
+                if (!TryLoadFreshLocked(out doc, out error))
                     return false;
                 string rootNorm = NormalizeRoot(rootPath);
                 string relNorm = NormalizeRel(relativePath);
                 string dateKey = date.ToString("yyyy-MM-dd");
 
-                // 移除同 captureId 或同路径旧记录
                 doc.Entries.RemoveAll(delegate(OwnershipLedgerEntry e)
                 {
                     return string.Equals(e.CaptureId, captureId, StringComparison.Ordinal)
@@ -194,13 +257,46 @@ namespace InspectionWidget.Storage
                     RelativePath = relNorm,
                     LengthBytes = lengthBytes,
                     Sha256Hex = (sha256Hex ?? string.Empty).ToLowerInvariant(),
+                    FileIdentity = fileIdentity,
                     RecordedUtc = DateTime.UtcNow
                 });
                 return TrySaveLocked(doc, out error);
             }
         }
 
-        /// <summary>核验目标文件确实由本工具创建且内容/长度未被外部篡改。</summary>
+        /// <summary>查询某相对路径当前登记的归属元数据（实时读取磁盘索引）。</summary>
+        public bool TryLookupEntry(string rootPath, string relativePath, out string captureId, out string sha256Hex, out string fileIdentity, out string error)
+        {
+            captureId = null;
+            sha256Hex = null;
+            fileIdentity = null;
+            error = null;
+            lock (_gate)
+            {
+                OwnershipLedgerDocument doc;
+                if (!TryLoadFreshLocked(out doc, out error))
+                    return false;
+                string rootNorm = NormalizeRoot(rootPath);
+                string relNorm = NormalizeRel(relativePath);
+                for (int i = 0; i < doc.Entries.Count; i++)
+                {
+                    OwnershipLedgerEntry e = doc.Entries[i];
+                    if (string.Equals(e.RootNormalized, rootNorm, PathComparison())
+                        && string.Equals(e.RelativePath, relNorm, PathComparison()))
+                    {
+                        captureId = e.CaptureId;
+                        sha256Hex = e.Sha256Hex;
+                        fileIdentity = e.FileIdentity;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 核验目标文件归属（严格要求匹配 CaptureId、句柄身份、硬链接数==1、非重解析点、SHA-256）。
+        /// </summary>
         public CaptureOwnershipKind VerifyFileOwnership(
             string captureId,
             string rootPath,
@@ -209,10 +305,34 @@ namespace InspectionWidget.Storage
             string relativePath,
             out string reason)
         {
+            byte[] ignored;
+            FileHandleIdentity ignoredId;
+            return VerifyAndReadOwnedFile(captureId, rootPath, deviceId, date, relativePath, false, false, out ignored, out ignoredId, out reason);
+        }
+
+        /// <summary>
+        /// 单次打开句柄并核验归属、句柄身份（硬链接/重解析点/最终路径/卷/索引）、SHA-256 及可选 PNG 解码，
+        /// 直接返回同一份已校验字节，彻底消除 TOCTOU 竞态（供 ZIP 导出与撤回/重截共用）。
+        /// </summary>
+        public CaptureOwnershipKind VerifyAndReadOwnedFile(
+            string captureId,
+            string rootPath,
+            string deviceId,
+            DateTime date,
+            string relativePath,
+            bool readAllBytes,
+            bool verifyPngDecode,
+            out byte[] verifiedBytes,
+            out FileHandleIdentity handleIdentity,
+            out string reason)
+        {
+            verifiedBytes = null;
+            handleIdentity = null;
             reason = null;
+
             string fullPath;
             string pathError;
-            if (!TryResolveSafePath(rootPath, relativePath, out fullPath, out pathError))
+            if (!TryResolveSafePath(rootPath, relativePath, _inspector, out fullPath, out pathError))
             {
                 reason = pathError;
                 return CaptureOwnershipKind.Tampered;
@@ -223,15 +343,22 @@ namespace InspectionWidget.Storage
                 return CaptureOwnershipKind.Unknown;
             }
 
+            if (string.IsNullOrWhiteSpace(captureId))
+            {
+                reason = "缺少归属编号 CaptureId，已拒绝无标识验证。";
+                return CaptureOwnershipKind.Tampered;
+            }
+
             lock (_gate)
             {
                 OwnershipLedgerDocument doc;
                 string loadError;
-                if (!TryLoadLocked(out doc, out loadError))
+                if (!TryLoadFreshLocked(out doc, out loadError))
                 {
                     reason = loadError;
-                    return CaptureOwnershipKind.Unknown;
+                    return CaptureOwnershipKind.Tampered;
                 }
+
                 string rootNorm = NormalizeRoot(rootPath);
                 string relNorm = NormalizeRel(relativePath);
                 string dateKey = date.ToString("yyyy-MM-dd");
@@ -252,13 +379,13 @@ namespace InspectionWidget.Storage
                     reason = "未在受保护归属索引中找到登记。";
                     return CaptureOwnershipKind.Unknown;
                 }
-                if (!string.IsNullOrEmpty(captureId)
-                    && !string.Equals(match.CaptureId, captureId, StringComparison.Ordinal))
+                if (!string.Equals(match.CaptureId, captureId, StringComparison.Ordinal))
                 {
-                    reason = "归属编号不匹配。";
+                    reason = "归属编号 CaptureId 不匹配。";
                     return CaptureOwnershipKind.Tampered;
                 }
                 if (!string.IsNullOrEmpty(deviceId)
+                    && !string.IsNullOrEmpty(match.DeviceId)
                     && !string.Equals(match.DeviceId, deviceId, StringComparison.Ordinal))
                 {
                     reason = "归属设备不匹配。";
@@ -272,19 +399,81 @@ namespace InspectionWidget.Storage
 
                 try
                 {
-                    var fi = new FileInfo(fullPath);
-                    if (fi.Length != match.LengthBytes)
+                    using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
-                        reason = "文件大小与登记不一致（可能已被外部修改）。";
-                        return CaptureOwnershipKind.Tampered;
+                        string idErr;
+                        FileHandleIdentity id;
+                        if (!_inspector.TryInspectOpenStream(fs, fullPath, out id, out idErr))
+                        {
+                            reason = idErr ?? "文件句柄身份校验失败。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+                        if (id.IsReparsePoint)
+                        {
+                            reason = "目标为重解析点/符号链接，已拒绝。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+                        if (id.NumberOfLinks > 1)
+                        {
+                            reason = "检测到硬链接（链接数 " + id.NumberOfLinks + " > 1），已拒绝。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+                        if (!PlatformFileIdentityInspector.IsPathWithinRoot(rootNorm, id.FinalPath))
+                        {
+                            reason = "句柄解析的最终规范路径超出允许根目录。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+                        if (Environment.OSVersion.Platform == PlatformID.Win32NT
+                            && !string.IsNullOrEmpty(match.FileIdentity))
+                        {
+                            string actualToken = id.ToIdentityToken();
+                            if (!string.Equals(actualToken, match.FileIdentity, StringComparison.OrdinalIgnoreCase))
+                            {
+                                reason = "文件物理身份（卷/索引 ID）与登记不符，可能已被外部替换。";
+                                return CaptureOwnershipKind.Tampered;
+                            }
+                        }
+
+                        if (id.LengthBytes != match.LengthBytes)
+                        {
+                            reason = "文件大小与登记不一致（可能已被外部修改）。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+
+                        byte[] bytes = null;
+                        string actualHash;
+                        if (readAllBytes || verifyPngDecode)
+                        {
+                            bytes = ReadAllFromStream(fs);
+                            if (bytes.LongLength != match.LengthBytes)
+                            {
+                                reason = "读取字节数与登记长度不一致。";
+                                return CaptureOwnershipKind.Tampered;
+                            }
+                            actualHash = ComputeSha256Hex(bytes);
+                        }
+                        else
+                        {
+                            actualHash = ComputeSha256Hex(fs);
+                        }
+
+                        if (!string.Equals(actualHash, match.Sha256Hex, StringComparison.OrdinalIgnoreCase))
+                        {
+                            reason = "文件 SHA-256 与登记不一致（可能已被外部修改）。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+
+                        if (verifyPngDecode && !IsValidPngBytes(bytes))
+                        {
+                            reason = "文件不是有效的可解码 PNG 图片。";
+                            return CaptureOwnershipKind.Tampered;
+                        }
+
+                        handleIdentity = id;
+                        if (readAllBytes)
+                            verifiedBytes = bytes;
+                        return CaptureOwnershipKind.Owned;
                     }
-                    string actualHash = ComputeSha256Hex(fullPath);
-                    if (!string.Equals(actualHash, match.Sha256Hex, StringComparison.OrdinalIgnoreCase))
-                    {
-                        reason = "文件 SHA-256 与登记不一致（可能已被外部修改）。";
-                        return CaptureOwnershipKind.Tampered;
-                    }
-                    return CaptureOwnershipKind.Owned;
                 }
                 catch (Exception ex)
                 {
@@ -294,12 +483,41 @@ namespace InspectionWidget.Storage
             }
         }
 
-        public static string ComputeSha256Hex(string filePath)
+        public static bool IsValidPngBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 8)
+                return false;
+            // PNG 签名头
+            if (bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4E || bytes[3] != 0x47
+                || bytes[4] != 0x0D || bytes[5] != 0x0A || bytes[6] != 0x1A || bytes[7] != 0x0A)
+                return false;
+            try
+            {
+                using (var ms = new MemoryStream(bytes, false))
+                using (var img = Image.FromStream(ms, false, true))
+                {
+                    return img.Width > 0 && img.Height > 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string ComputeSha256Hex(Stream stream)
         {
             using (SHA256 sha = SHA256.Create())
+            {
+                return ToHex(sha.ComputeHash(stream));
+            }
+        }
+
+        public static string ComputeSha256Hex(string filePath)
+        {
             using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                return ToHex(sha.ComputeHash(fs));
+                return ComputeSha256Hex(fs);
             }
         }
 
@@ -311,6 +529,18 @@ namespace InspectionWidget.Storage
             }
         }
 
+        private static byte[] ReadAllFromStream(Stream stream)
+        {
+            using (var ms = new MemoryStream())
+            {
+                var buffer = new byte[65536];
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                    ms.Write(buffer, 0, read);
+                return ms.ToArray();
+            }
+        }
+
         private static string ToHex(byte[] bytes)
         {
             var sb = new StringBuilder(bytes.Length * 2);
@@ -319,56 +549,46 @@ namespace InspectionWidget.Storage
             return sb.ToString();
         }
 
-        private bool TryLoadLocked(out OwnershipLedgerDocument doc, out string error)
+        private bool TryLoadFreshLocked(out OwnershipLedgerDocument doc, out string error)
         {
+            doc = null;
             error = null;
-            if (_cached != null)
-            {
-                doc = _cached;
-                return true;
-            }
             if (!File.Exists(_ledgerPath))
             {
-                _cached = new OwnershipLedgerDocument { Version = 1, Entries = new List<OwnershipLedgerEntry>() };
-                doc = _cached;
+                doc = new OwnershipLedgerDocument { Version = 2, Entries = new List<OwnershipLedgerEntry>() };
                 return true;
             }
             try
             {
                 string raw = File.ReadAllText(_ledgerPath, Encoding.UTF8);
-                string json = raw;
-                if (_protector != null)
+                if (string.IsNullOrWhiteSpace(raw))
                 {
-                    json = _protector.Unprotect(raw);
-                    if (json == null)
-                    {
-                        doc = null;
-                        error = "归属索引解密失败，已冻结高风险覆盖/移出操作。";
-                        return false;
-                    }
+                    error = "归属索引文件为空，已安全冻结覆盖/移出/导出操作。";
+                    return false;
+                }
+                string json = _protector.Unprotect(raw);
+                if (json == null)
+                {
+                    error = "归属索引解密失败，已冻结高风险覆盖/移出操作。";
+                    return false;
                 }
                 byte[] bytes = Encoding.UTF8.GetBytes(json);
                 var ser = new DataContractJsonSerializer(typeof(OwnershipLedgerDocument));
                 using (var ms = new MemoryStream(bytes, false))
                 {
                     var loaded = ser.ReadObject(ms) as OwnershipLedgerDocument;
-                    if (loaded == null)
+                    if (loaded == null || loaded.Entries == null)
                     {
-                        doc = null;
-                        error = "归属索引内容为空。";
+                        error = "归属索引内容损坏，已安全冻结。";
                         return false;
                     }
-                    if (loaded.Entries == null)
-                        loaded.Entries = new List<OwnershipLedgerEntry>();
-                    _cached = loaded;
                     doc = loaded;
                     return true;
                 }
             }
             catch (Exception ex)
             {
-                doc = null;
-                error = "读取归属索引失败：" + ex.Message;
+                error = "读取或解密归属索引失败（已安全冻结）：" + ex.Message;
                 return false;
             }
         }
@@ -381,6 +601,7 @@ namespace InspectionWidget.Storage
                 string dir = Path.GetDirectoryName(_ledgerPath);
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
+                doc.Version = 2;
                 byte[] jsonBytes;
                 var ser = new DataContractJsonSerializer(typeof(OwnershipLedgerDocument));
                 using (var ms = new MemoryStream())
@@ -388,9 +609,12 @@ namespace InspectionWidget.Storage
                     ser.WriteObject(ms, doc);
                     jsonBytes = ms.ToArray();
                 }
-                string payload = Encoding.UTF8.GetString(jsonBytes);
-                if (_protector != null)
-                    payload = _protector.Protect(payload);
+                string payload = _protector.Protect(Encoding.UTF8.GetString(jsonBytes));
+                if (string.IsNullOrEmpty(payload))
+                {
+                    error = "归属索引加密结果为空，拒绝写入明文。";
+                    return false;
+                }
                 byte[] diskBytes = Encoding.UTF8.GetBytes(payload);
                 AtomicWriteResult res = _writer.WriteAllBytes(_ledgerPath, diskBytes);
                 if (!res.Written)
@@ -398,7 +622,6 @@ namespace InspectionWidget.Storage
                     error = res.Error ?? "写入归属索引失败。";
                     return false;
                 }
-                _cached = doc;
                 return true;
             }
             catch (Exception ex)
@@ -410,7 +633,8 @@ namespace InspectionWidget.Storage
 
         private static string NormalizeRoot(string path)
         {
-            return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return PlatformFileIdentityInspector.StripExtendedLengthPrefix(Path.GetFullPath(path))
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
 
         private static string NormalizeRel(string rel)
@@ -423,34 +647,6 @@ namespace InspectionWidget.Storage
             return Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-        }
-
-        private static bool HasReparsePointInPath(string rootNorm, string fullPath)
-        {
-            string current = fullPath;
-            StringComparison cmp = PathComparison();
-            while (!string.IsNullOrEmpty(current) && current.Length >= rootNorm.Length)
-            {
-                try
-                {
-                    if (File.Exists(current) || Directory.Exists(current))
-                    {
-                        FileAttributes attrs = File.GetAttributes(current);
-                        if ((attrs & FileAttributes.ReparsePoint) != 0)
-                            return true;
-                    }
-                }
-                catch
-                {
-                    return false;
-                }
-                if (string.Equals(current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), rootNorm, cmp))
-                    break;
-                string parent = Path.GetDirectoryName(current);
-                if (parent == current) break;
-                current = parent;
-            }
-            return false;
         }
     }
 }

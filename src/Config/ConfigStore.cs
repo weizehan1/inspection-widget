@@ -528,6 +528,9 @@ namespace InspectionWidget.Config
             // 避免把老版本程序写出的 null 列表当成需要重写的缺字段配置。
             if (config.QuickLinks == null)
                 config.QuickLinks = new List<QuickLinkEntry>();
+            if (config.DeviceBindings == null)
+                config.DeviceBindings = new List<DeviceBindingEntry>();
+            config.EnsureStableIds();
             foreach (CredentialEntry entry in config.Credentials)
                 entry.NeedsReset = string.IsNullOrEmpty(entry.EncryptedSecret);
             return defaulted;

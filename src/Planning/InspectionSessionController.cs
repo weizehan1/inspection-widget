@@ -22,7 +22,54 @@ namespace InspectionWidget.Planning
         private bool _showVisitedOverride;
         private string _progressProtectError;
         private string _progressSaveError;
+        private string _migrationWarning;
+        private string _v1BackupPath;
         private bool _pendingRolloverUiRefresh;
+        private CaptureCoordinator _coordinator;
+
+        public string MigrationWarning
+        {
+            get { return _migrationWarning; }
+        }
+
+        public string V1BackupPath
+        {
+            get { return _v1BackupPath; }
+        }
+
+        public CaptureCoordinator Coordinator
+        {
+            get { return _coordinator; }
+        }
+
+        public void AttachCoordinator(CaptureCoordinator coordinator)
+        {
+            _coordinator = coordinator;
+            if (_coordinator != null)
+            {
+                _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
+                if (_progressStore != null)
+                {
+                    _coordinator.ExternalStateLoader = delegate
+                    {
+                        InspectionProgressSnapshot snap;
+                        string err;
+                        if (_progressStore.TryLoad(out snap, out err))
+                            return snap;
+                        return null;
+                    };
+                }
+            }
+        }
+
+        public bool PersistCoordinatorState(string lastOperationId, out string error)
+        {
+            error = null;
+            if (_coordinator != null)
+                _plan.SyncCaptureRecords(_coordinator.ExportRecords(), _coordinator.Revision, lastOperationId);
+            SaveProgress(out error);
+            return string.IsNullOrEmpty(error);
+        }
 
         public InspectionSessionController(
             IClock clock,
@@ -379,12 +426,69 @@ namespace InspectionWidget.Planning
 
             ProgressRestoreStatus status;
             string restoreError;
+            if (ProgressMigration.NeedsMigration(snapshot))
+            {
+                // 先校验 v1 结构合法性，再先耐久备份原件、原子迁移至 v2 并回读核对！
+                string preErr;
+                ProgressRestoreStatus preStatus;
+                // 使用临时副本校验结构与日期
+                var probe = new InspectionPlan(new FixedClock(snapshot.Date == default(DateTime) ? DateTime.Now : snapshot.Date), snapshot.Devices);
+                if (!probe.RestoreWithStatus(snapshot, out preStatus, out preErr) && preStatus != ProgressRestoreStatus.PreviousDayValid)
+                {
+                    _progressProtectError = preErr ?? "v1 进度文件结构无效，已进入只读保护模式。";
+                    error = _progressProtectError;
+                    return false;
+                }
+
+                string backupPath;
+                string backupErr;
+                if (!ProgressMigration.TryBackupV1File(_progressStore.Path, new AtomicConfigWriter(), out backupPath, out backupErr))
+                {
+                    _progressProtectError = "v1 进度迁移备份失败，已进入只读保护模式（未覆盖原文件）：" + (backupErr ?? "未知错误");
+                    error = _progressProtectError;
+                    return false;
+                }
+                _v1BackupPath = backupPath;
+
+                string migWarning;
+                InspectionProgressSnapshot migrated = ProgressMigration.MigrateV1ToV2(
+                    snapshot,
+                    _config != null ? _config.RootPath : null,
+                    out migWarning);
+                _migrationWarning = migWarning;
+
+                string saveErr;
+                if (!_progressStore.TrySave(migrated, out saveErr))
+                {
+                    _progressProtectError = "v1→v2 迁移写入失败，已进入只读保护模式：" + (saveErr ?? "未知错误");
+                    error = _progressProtectError;
+                    return false;
+                }
+
+                // 回读校验迁移后的 v2 文件
+                InspectionProgressSnapshot reloaded;
+                string reloadErr;
+                if (!_progressStore.TryLoad(out reloaded, out reloadErr)
+                    || reloaded == null
+                    || reloaded.SchemaVersion != ProgressMigration.V2SchemaVersion
+                    || reloaded.Date.Date != migrated.Date.Date
+                    || !string.Equals(reloaded.RoundId, migrated.RoundId, StringComparison.Ordinal))
+                {
+                    _progressProtectError = "v1→v2 迁移后回读校验失败，已进入只读保护模式：" + (reloadErr ?? "版本或标识不一致");
+                    error = _progressProtectError;
+                    return false;
+                }
+                snapshot = reloaded;
+            }
+
             if (_plan.RestoreWithStatus(snapshot, out status, out restoreError))
             {
                 _progressProtectError = null;
                 _progressSaveError = null;
                 _plan.ReconcileDevices(_config != null ? _config.Devices : null);
                 _plan.EnsureCurrentDay();
+                if (_coordinator != null)
+                    _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
                 return true;
             }
 
@@ -405,6 +509,13 @@ namespace InspectionWidget.Planning
             _progressProtectError = restoreError ?? "巡检进度校验失败，已保护原文件。";
             error = _progressProtectError;
             return false;
+        }
+
+        private sealed class FixedClock : IClock
+        {
+            private readonly DateTime _now;
+            public FixedClock(DateTime now) { _now = now; }
+            public DateTime Now { get { return _now; } }
         }
 
         private void SaveProgress(out string error)

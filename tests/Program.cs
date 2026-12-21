@@ -7,6 +7,9 @@ namespace InspectionWidget.Tests
     {
         private static int Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0] == "--tx-worker")
+                return Round2RemediationTests.RunTxWorkerProcess(args);
+
             bool windowsUiRequested = Array.IndexOf(args ?? new string[0], "--windows-ui") >= 0;
 
             DeviceNameValidatorTests.RunAll();
@@ -46,6 +49,7 @@ namespace InspectionWidget.Tests
             SettingsPerformanceTests.RunAll();
             CaptureTransactionTests.RunAll();
             EnterpriseWorkflowTests.RunAll();
+            Round2RemediationTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)

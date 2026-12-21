@@ -17,7 +17,7 @@ namespace InspectionWidget.Tests
 {
     public static class MainFormUiTests
     {
-        public const int CaseCount = 17;
+        public const int CaseCount = 20;
 
         private sealed class StepClock : IClock
         {
@@ -870,6 +870,8 @@ namespace InspectionWidget.Tests
                     Application.DoEvents();
                     FieldInfo lastDev = typeof(MainForm).GetField("_lastSavedDevice", BindingFlags.Instance | BindingFlags.NonPublic);
                     lastDev.SetValue(env.Form, "核心A");
+                    FieldInfo lastDate = typeof(MainForm).GetField("_lastSavedDate", BindingFlags.Instance | BindingFlags.NonPublic);
+                    lastDate.SetValue(env.Form, DateTime.Today);
                     var msg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Z };
                     MethodInfo cmd = typeof(MainForm).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
                     bool handled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
@@ -878,6 +880,11 @@ namespace InspectionWidget.Tests
                     Assert.Equal(PanelState.Waiting, sm.State);
                     Assert.Equal("核心A", sm.CurrentDevice);
                     Invoke(env.Form, "CancelWaitingIfActive");
+
+                    // 跨日必须失效
+                    lastDate.SetValue(env.Form, DateTime.Today.AddDays(-1));
+                    bool staleHandled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
+                    Assert.False(staleHandled, "跨日后 Ctrl+Z 应失效");
                 }
             });
 
@@ -896,6 +903,78 @@ namespace InspectionWidget.Tests
                     var showBtn = (Button)Field(env.Form, "_showVisitedButton");
                     Assert.True(recBtn.Width >= 72 && recBtn.Height >= 28, "未显示父窗时恢复键尺寸仍须正确：" + recBtn.Size);
                     Assert.True(showBtn.Width >= 82 && showBtn.Height >= 28, "未显示父窗时查看已点过尺寸仍须正确：" + showBtn.Size);
+                }
+            });
+
+            TestRunner.Run("UI-Main：当前焦点任务区与打包今日截图入口可见且按钮不裁切", () =>
+            {
+                AppConfig cfg = MainEnv.BuildDefaultConfig();
+                cfg.PlanModeEnabled = true;
+                cfg.Devices = new List<string> { "核心A", "汇聚B", "接入C" };
+                using (var env = new MainEnv(cfg, null))
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    var focusCard = (Panel)Field(env.Form, "_focusCardPanel");
+                    var zipBtn = (Button)Field(env.Form, "_exportZipButton");
+                    var usbBtn = (Button)Field(env.Form, "_usbSyncButton");
+                    var capBtn = (Button)Field(env.Form, "_focusCaptureButton");
+                    Assert.True(focusCard.Visible, "计划模式下当前焦点任务卡应可见");
+                    Assert.True(zipBtn.Visible && zipBtn.Height >= 28, "打包今日截图按钮应可见且高度>=28");
+                    Assert.True(usbBtn.Visible && usbBtn.Height >= 28, "从U盘同步按钮应可见且高度>=28");
+                    Assert.True(capBtn.Visible && capBtn.Height >= 32, "开始截屏主按钮应可见且高度>=32");
+                    Assert.False(zipBtn.Bounds.IntersectsWith(usbBtn.Bounds), "同步与打包按钮不得重叠");
+                }
+            });
+
+            TestRunner.Run("UI-Main：长中文标题单列切换后区高与实际排版总高一致且不重叠", () =>
+            {
+                int[] counts = { 2, 3, 5 };
+                for (int c = 0; c < counts.Length; c++)
+                {
+                    AppConfig cfg = MainEnv.BuildDefaultConfig();
+                    cfg.PlanModeEnabled = true;
+                    cfg.QuickLinks = new List<QuickLinkEntry>();
+                    for (int i = 0; i < counts[c]; i++)
+                    {
+                        cfg.QuickLinks.Add(new QuickLinkEntry
+                        {
+                            Id = "lnk-" + i,
+                            Title = "超长数据中心核心监控平台入口名称第" + (i + 1) + "号",
+                            Url = "https://mon" + i + ".example.com",
+                            Enabled = true
+                        });
+                    }
+                    using (var env = new MainEnv(cfg, null))
+                    {
+                        env.Form.Show();
+                        Application.DoEvents();
+                        var host = (Panel)Field(env.Form, "_quickLinkZonePanel");
+                        var planCard = (Panel)Field(env.Form, "_planCardPanel");
+                        int maxBottom = 0;
+                        foreach (Control child in host.Controls)
+                            maxBottom = Math.Max(maxBottom, child.Bottom);
+                        Assert.True(host.Height >= maxBottom, "单列切换后区高(" + host.Height + ")不得小于按钮底边(" + maxBottom + ") count=" + counts[c]);
+                        Assert.True(planCard.Top >= host.Bottom, "计划卡顶边不得与快捷链接区重叠 count=" + counts[c]);
+                    }
+                }
+            });
+
+            TestRunner.Run("UI-Main：WithdrawConfirmDialog 严格核对文件名才启用确认按钮", () =>
+            {
+                using (var dlg = new WithdrawConfirmDialog("核心A", "核心A.png"))
+                {
+                    dlg.Show();
+                    Application.DoEvents();
+                    var confirmBtn = (Button)Field(dlg, "_confirmButton");
+                    var box = (TextBox)Field(dlg, "_confirmBox");
+                    Assert.False(confirmBtn.Enabled);
+                    box.Text = "错误.png";
+                    Application.DoEvents();
+                    Assert.False(confirmBtn.Enabled);
+                    box.Text = "核心A.png";
+                    Application.DoEvents();
+                    Assert.True(confirmBtn.Enabled);
                 }
             });
         }

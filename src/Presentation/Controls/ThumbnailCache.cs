@@ -40,6 +40,13 @@ namespace InspectionWidget.Presentation.Controls
             get { lock (_gate) { return _totalBytes; } }
         }
 
+        public static string BuildCacheKey(string captureId, int revision)
+        {
+            if (string.IsNullOrEmpty(captureId))
+                return string.Empty;
+            return captureId + "@r" + revision;
+        }
+
         public bool TryGetClone(string key, out Bitmap clone)
         {
             clone = null;

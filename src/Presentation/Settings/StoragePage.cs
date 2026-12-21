@@ -27,6 +27,8 @@ namespace InspectionWidget.Presentation.Settings
         public readonly TextBox FolderPatternTextBox;
         public readonly TextBox FolderPreviewTextBox;
         public readonly CheckBox AutoClearCheckBox;
+        public readonly CheckBox PrivacyModeCheckBox;
+        public readonly CheckBox ReduceMotionCheckBox;
         public readonly ComboBox UiScaleComboBox;
         public readonly CheckBox PlanModeCheckBox;
         public readonly RadioButton HideVisitedTrueRadio;
@@ -62,6 +64,8 @@ namespace InspectionWidget.Presentation.Settings
         public event Action ClearUsbRootRequested;
         public event Action<string> FolderPatternEdited;
         public event Action<bool> AutoClearChanged;
+        public event Action<bool> PrivacyModeChanged;
+        public event Action<bool> ReduceMotionChanged;
         public event Action<int> UiScaleIndexChanged;
         public event Action<bool> PlanModeChanged;
         public event Action<bool> HideVisitedChanged;
@@ -173,6 +177,38 @@ namespace InspectionWidget.Presentation.Settings
             {
                 if (!_suppressEvents && AutoClearChanged != null)
                     AutoClearChanged(AutoClearCheckBox.Checked);
+            };
+
+            PrivacyModeCheckBox = new CheckBox
+            {
+                Text = "回看条隐私模式（隐藏缩略图）",
+                AutoSize = false,
+                UseCompatibleTextRendering = false,
+                Font = fonts.Body,
+                ForeColor = UiTheme.PrimaryTextColor,
+                BackColor = UiTheme.CardBackColor,
+                AccessibleName = "回看条隐私模式"
+            };
+            PrivacyModeCheckBox.CheckedChanged += delegate
+            {
+                if (!_suppressEvents && PrivacyModeChanged != null)
+                    PrivacyModeChanged(PrivacyModeCheckBox.Checked);
+            };
+
+            ReduceMotionCheckBox = new CheckBox
+            {
+                Text = "减少动效（直达终态）",
+                AutoSize = false,
+                UseCompatibleTextRendering = false,
+                Font = fonts.Body,
+                ForeColor = UiTheme.PrimaryTextColor,
+                BackColor = UiTheme.CardBackColor,
+                AccessibleName = "减少动效"
+            };
+            ReduceMotionCheckBox.CheckedChanged += delegate
+            {
+                if (!_suppressEvents && ReduceMotionChanged != null)
+                    ReduceMotionChanged(ReduceMotionCheckBox.Checked);
             };
 
             _scaleCaption = MakeCaption("界面缩放", fonts.Body);
@@ -318,6 +354,8 @@ namespace InspectionWidget.Presentation.Settings
             Controls.Add(_previewCaption);
             Controls.Add(FolderPreviewTextBox);
             Controls.Add(AutoClearCheckBox);
+            Controls.Add(PrivacyModeCheckBox);
+            Controls.Add(ReduceMotionCheckBox);
             Controls.Add(_scaleCaption);
             Controls.Add(UiScaleComboBox);
             Controls.Add(PlanModeCheckBox);
@@ -385,6 +423,8 @@ namespace InspectionWidget.Presentation.Settings
                 }
                 FolderPatternTextBox.Text = FolderNamePattern.Normalize(draft.FolderPattern);
                 AutoClearCheckBox.Checked = draft.AutoClearClipboard;
+                PrivacyModeCheckBox.Checked = draft.PrivacyMode;
+                ReduceMotionCheckBox.Checked = draft.ReduceMotion;
                 UiScaleComboBox.SelectedIndex = UiScale.IndexForPercent(draft.UiScalePercent);
                 PlanModeCheckBox.Checked = draft.PlanModeEnabled;
                 HideVisitedTrueRadio.Checked = draft.HideVisitedDevices;
@@ -463,9 +503,26 @@ namespace InspectionWidget.Presentation.Settings
             if (force)
                 _layout.Invalidate();
 
-            UiTheme.UiFontSet fonts = UiTheme.GetFonts(_metrics.Scale);
             int w = ClientSize.Width;
             int h = ClientSize.Height;
+            var cacheKey = new StorageLayoutKey
+            {
+                ClientWidth = w,
+                ClientHeight = h,
+                DpiRounded = (int)Math.Round(_metrics.Dpi),
+                ScalePercent = _metrics.UserScalePercent,
+                ContentVersion = _contentVersion,
+                StatusVisible = _statusVisible
+            };
+            StorageLayoutResult res;
+            if (!force && _layout.TryGetCached(cacheKey, out res))
+            {
+                _lastLayout = res;
+                ApplyLayoutPositions(res);
+                return;
+            }
+
+            UiTheme.UiFontSet fonts = UiTheme.GetFonts(_metrics.Scale);
             int statusH = _statusVisible
                 ? TextMetrics.MeasureWrappedHeight(RootStatusLabel.Text, fonts.Small, Math.Max(160, w - _metrics.Px(72)), _metrics.Px(18))
                 : 0;
@@ -485,6 +542,8 @@ namespace InspectionWidget.Presentation.Settings
                 UsbSelectBtnSize = TextMetrics.MeasureButtonSize("选择…", fonts.Body, _metrics, false),
                 UsbClearBtnSize = TextMetrics.MeasureButtonSize("清除", fonts.Body, _metrics, false),
                 AutoClearSize = new Size(0, TextMetrics.MeasureSingleLine(AutoClearCheckBox.Text, fonts.Body).Height + _metrics.Px(6)),
+                PrivacyModeSize = new Size(0, TextMetrics.MeasureSingleLine(PrivacyModeCheckBox.Text, fonts.Body).Height + _metrics.Px(6)),
+                ReduceMotionSize = new Size(0, TextMetrics.MeasureSingleLine(ReduceMotionCheckBox.Text, fonts.Body).Height + _metrics.Px(6)),
                 PlanModeSize = new Size(0, TextMetrics.MeasureSingleLine(PlanModeCheckBox.Text, fonts.Body).Height + _metrics.Px(6)),
                 HideTrueSize = new Size(0, TextMetrics.MeasureSingleLine(HideVisitedTrueRadio.Text, fonts.Body).Height + _metrics.Px(6)),
                 HideFalseSize = new Size(0, TextMetrics.MeasureSingleLine(HideVisitedFalseRadio.Text, fonts.Body).Height + _metrics.Px(6)),
@@ -493,8 +552,13 @@ namespace InspectionWidget.Presentation.Settings
                 ModeBitBltSize = new Size(TextMetrics.MeasureSingleLine(ModeBitBltRadio.Text, fonts.Body).Width + _metrics.Px(28), _metrics.Px(24))
             };
 
-            StorageLayoutResult res = _layout.Measure(input);
+            res = _layout.Measure(input);
             _lastLayout = res;
+            ApplyLayoutPositions(res);
+        }
+
+        private void ApplyLayoutPositions(StorageLayoutResult res)
+        {
             int ox = AutoScrollPosition.X;
             int oy = AutoScrollPosition.Y;
 
@@ -521,6 +585,8 @@ namespace InspectionWidget.Presentation.Settings
                 SetBoundsOffset(FolderPreviewTextBox, res.PreviewBoxBounds, ox, oy);
 
                 SetBoundsOffset(AutoClearCheckBox, res.AutoClearBounds, ox, oy);
+                SetBoundsOffset(PrivacyModeCheckBox, res.PrivacyModeBounds, ox, oy);
+                SetBoundsOffset(ReduceMotionCheckBox, res.ReduceMotionBounds, ox, oy);
                 SetBoundsOffset(_scaleCaption, res.ScaleCaptionBounds, ox, oy);
                 SetBoundsOffset(UiScaleComboBox, res.ScaleComboBounds, ox, oy);
 

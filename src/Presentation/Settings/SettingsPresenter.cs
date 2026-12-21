@@ -13,6 +13,7 @@ namespace InspectionWidget.Presentation.Settings
         public List<string> DeviceNames;
         public List<CredentialRowCollector.RowInput> CredentialInputs;
         public List<QuickLinkEntry> QuickLinks;
+        public List<DeviceBindingEntry> DeviceBindings;
         public string RootPath;
         public string UsbSyncRootPath;
         public string FolderPattern;
@@ -21,6 +22,8 @@ namespace InspectionWidget.Presentation.Settings
         public CaptureMode CaptureMode;
         public bool PlanModeEnabled;
         public bool HideVisitedDevices;
+        public bool ReduceMotion;
+        public bool PrivacyMode;
         public string SavedRevision;
         public bool ImportPending;
         public List<DeviceRenameRecord> PendingRenames;
@@ -110,6 +113,7 @@ namespace InspectionWidget.Presentation.Settings
                     if (src == null) continue;
                     credsCopy.Add(new CredentialRowCollector.RowInput
                     {
+                        Id = src.Id,
                         Title = src.Title,
                         OriginalSecret = src.OriginalSecret,
                         Hotkey = src.Hotkey,
@@ -120,12 +124,22 @@ namespace InspectionWidget.Presentation.Settings
                     });
                 }
             }
+            var bindingsCopy = new List<DeviceBindingEntry>();
+            if (draft.DeviceBindings != null)
+            {
+                for (int i = 0; i < draft.DeviceBindings.Count; i++)
+                {
+                    if (draft.DeviceBindings[i] != null)
+                        bindingsCopy.Add(draft.DeviceBindings[i].Clone());
+                }
+            }
             return new SettingsSaveSnapshot
             {
                 DraftConfig = snap,
                 DeviceNames = new List<string>(draft.DeviceNames()),
                 CredentialInputs = credsCopy,
                 QuickLinks = QuickLinkCloner.CloneList(draft.QuickLinks),
+                DeviceBindings = bindingsCopy,
                 RootPath = draft.RootPath,
                 UsbSyncRootPath = draft.UsbSyncRootPath,
                 FolderPattern = draft.FolderPattern,
@@ -134,6 +148,8 @@ namespace InspectionWidget.Presentation.Settings
                 CaptureMode = draft.CaptureMode,
                 PlanModeEnabled = draft.PlanModeEnabled,
                 HideVisitedDevices = draft.HideVisitedDevices,
+                ReduceMotion = draft.ReduceMotion,
+                PrivacyMode = draft.PrivacyMode,
                 SavedRevision = draft.SavedRevision,
                 ImportPending = draft.ImportPending,
                 PendingRenames = new List<DeviceRenameRecord>(draft.PendingDeviceRenames),

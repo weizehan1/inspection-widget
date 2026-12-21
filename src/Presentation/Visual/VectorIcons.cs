@@ -17,7 +17,8 @@ namespace InspectionWidget.Presentation.Visual
         Key,
         Warning,
         ChevronDown,
-        ChevronRight
+        ChevronRight,
+        Close
     }
 
     /// <summary>
@@ -171,6 +172,11 @@ namespace InspectionWidget.Presentation.Visual
                             new PointF(x + 10.2f * s, y + 8f * s),
                             new PointF(x + 6.2f * s, y + 12f * s)
                         });
+                        break;
+
+                    case VectorIconKind.Close:
+                        g.DrawLine(pen, x + 4f * s, y + 4f * s, x + 12f * s, y + 12f * s);
+                        g.DrawLine(pen, x + 12f * s, y + 4f * s, x + 4f * s, y + 12f * s);
                         break;
                 }
             }

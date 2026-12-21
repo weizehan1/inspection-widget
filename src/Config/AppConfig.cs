@@ -15,6 +15,9 @@ namespace InspectionWidget.Config
     [DataContract]
     public sealed class DeviceBindingEntry
     {
+        [DataMember(EmitDefaultValue = false)]
+        public string DeviceId { get; set; }
+
         [DataMember]
         public string DeviceName { get; set; }
 
@@ -23,6 +26,17 @@ namespace InspectionWidget.Config
 
         [DataMember]
         public string LinkedCredentialId { get; set; }
+
+        public DeviceBindingEntry Clone()
+        {
+            return new DeviceBindingEntry
+            {
+                DeviceId = DeviceId,
+                DeviceName = DeviceName,
+                LinkedQuickLinkId = LinkedQuickLinkId,
+                LinkedCredentialId = LinkedCredentialId
+            };
+        }
     }
 
     /// <summary>一条凭据：名称 + DPAPI 密文（Base64）。明文永不落盘。</summary>
@@ -144,9 +158,42 @@ namespace InspectionWidget.Config
         [DataMember(EmitDefaultValue = false)]
         public bool ReduceMotion { get; set; }
 
+        /// <summary>回看条隐私模式（v2.0.0）：开启后隐藏回看条缩略图。</summary>
+        [DataMember(EmitDefaultValue = false)]
+        public bool PrivacyMode { get; set; }
+
         /// <summary>设备级关联引用（v2.0.0，可选）：关联快捷链接 ID 与凭据 ID，不复制密钥。</summary>
         [DataMember(EmitDefaultValue = false)]
         public List<DeviceBindingEntry> DeviceBindings { get; set; }
+
+        /// <summary>为缺少稳定 ID 的快捷链接、凭据与设备绑定补齐 ID（保留已有 ID）。</summary>
+        public void EnsureStableIds()
+        {
+            if (QuickLinks != null)
+            {
+                for (int i = 0; i < QuickLinks.Count; i++)
+                {
+                    if (QuickLinks[i] != null && string.IsNullOrWhiteSpace(QuickLinks[i].Id))
+                        QuickLinks[i].Id = "lnk-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                }
+            }
+            if (Credentials != null)
+            {
+                for (int i = 0; i < Credentials.Count; i++)
+                {
+                    if (Credentials[i] != null && string.IsNullOrWhiteSpace(Credentials[i].Id))
+                        Credentials[i].Id = "crd-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                }
+            }
+            if (DeviceBindings != null)
+            {
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    if (DeviceBindings[i] != null && string.IsNullOrWhiteSpace(DeviceBindings[i].DeviceId))
+                        DeviceBindings[i].DeviceId = "dev-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                }
+            }
+        }
 
         public AppConfig()
         {
@@ -182,6 +229,7 @@ namespace InspectionWidget.Config
             PlanModeEnabled = false;
             HideVisitedDevices = true;
             ReduceMotion = false;
+            PrivacyMode = false;
         }
 
         /// <summary>默认配置：两条示例设备，其余按约定默认值。</summary>
@@ -204,8 +252,11 @@ namespace InspectionWidget.Config
                 FolderNamePattern = global::InspectionWidget.Config.FolderNamePattern.Default,
                 TrayHintShown = false,
                 QuickLinks = new List<QuickLinkEntry>(),
+                DeviceBindings = new List<DeviceBindingEntry>(),
                 PlanModeEnabled = false,
-                HideVisitedDevices = true
+                HideVisitedDevices = true,
+                ReduceMotion = false,
+                PrivacyMode = false
             };
         }
     }

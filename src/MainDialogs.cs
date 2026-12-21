@@ -234,4 +234,295 @@ namespace InspectionWidget
             CancelButton = later;
         }
     }
+
+    /// <summary>撤回并移入备份区二次确认弹窗：要求用户核对并输入目标文件名确认（P0-01）。</summary>
+    internal sealed class WithdrawConfirmDialog : Form
+    {
+        private readonly TextBox _confirmBox;
+        private readonly Button _confirmButton;
+        private readonly string _expectedFileName;
+
+        public string ConfirmedFileName
+        {
+            get { return _confirmBox != null ? _confirmBox.Text.Trim() : string.Empty; }
+        }
+
+        public WithdrawConfirmDialog(string deviceName, string fileName)
+        {
+            _expectedFileName = fileName ?? string.Empty;
+            Text = "撤回并移入备份区";
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(468, 250);
+            BackColor = UiTheme.PageBackColor;
+            Font = UiTheme.BodyFont;
+
+            var host = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.PageBackColor,
+                Padding = new Padding(14)
+            };
+            var card = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.CardBackColor,
+                Padding = new Padding(16, 14, 14, 14)
+            };
+            card.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var p = (Panel)sender;
+                using (var pen = new Pen(UiTheme.BorderColor, 1f))
+                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+                using (var brush = new SolidBrush(UiTheme.WarningColor))
+                    e.Graphics.FillRectangle(brush, 0, 0, 3, p.Height);
+            };
+
+            var info = new Label
+            {
+                Text = "将把设备「" + (deviceName ?? string.Empty) + "」的以下截图移入同卷受保护撤回备份区（可一键原位恢复），并取消已点勾选。\n\n请输入文件名以确认：\n" + _expectedFileName,
+                AutoSize = true,
+                MaximumSize = new Size(408, 0),
+                Location = new Point(16, 14),
+                Font = UiTheme.BodyFont,
+                ForeColor = UiTheme.PrimaryTextColor,
+                BackColor = UiTheme.CardBackColor
+            };
+            _confirmBox = new TextBox
+            {
+                Location = new Point(16, 126),
+                Width = 408,
+                Font = UiTheme.BodyFont,
+                AccessibleName = "确认移出的文件名"
+            };
+            var hint = new Label
+            {
+                Text = "若仅想取消对勾并保留原图在目录中，请点击取消并使用「撤销已点（仅取消勾选）」。",
+                AutoSize = true,
+                MaximumSize = new Size(408, 0),
+                Location = new Point(16, 158),
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.WeakTextColor,
+                BackColor = UiTheme.CardBackColor
+            };
+
+            card.Controls.Add(info);
+            card.Controls.Add(_confirmBox);
+            card.Controls.Add(hint);
+            host.Controls.Add(card);
+
+            var buttons = DialogCardHelper.CreateButtonDock();
+            _confirmButton = UiTheme.DangerButton("确认撤回并移出");
+            _confirmButton.Enabled = false;
+            _confirmButton.Margin = new Padding(0);
+            _confirmButton.DialogResult = DialogResult.Yes;
+            DialogCardHelper.FitButton(_confirmButton, 1.0);
+
+            var cancel = UiTheme.SecondaryButton("取消");
+            cancel.Margin = new Padding(0, 0, 8, 0);
+            cancel.DialogResult = DialogResult.Cancel;
+            DialogCardHelper.FitButton(cancel, 1.0);
+
+            _confirmBox.TextChanged += delegate
+            {
+                _confirmButton.Enabled = string.Equals(
+                    _confirmBox.Text.Trim(),
+                    _expectedFileName,
+                    System.StringComparison.OrdinalIgnoreCase);
+            };
+
+            buttons.Controls.Add(_confirmButton);
+            buttons.Controls.Add(cancel);
+            Controls.Add(host);
+            Controls.Add(buttons);
+            AcceptButton = _confirmButton;
+            CancelButton = cancel;
+        }
+    }
+
+    /// <summary>打包今日截图 ZIP 预览对话框：展示纳入/排除数量、原因、目标路径与取消按钮（P0-07）。</summary>
+    internal sealed class DailyZipPreviewDialog : Form
+    {
+        private readonly TextBox _outputPathBox;
+        private readonly Label _summaryLabel;
+        private readonly TextBox _detailsBox;
+        private readonly Button _exportButton;
+        private readonly string _rootPath;
+        private readonly System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord> _records;
+        private readonly InspectionWidget.Storage.OwnedFileVerifier _verifier;
+        private readonly System.DateTime _date;
+
+        public string SelectedOutputPath
+        {
+            get { return _outputPathBox.Text.Trim(); }
+        }
+
+        public DailyZipPreviewDialog(
+            string rootPath,
+            System.Collections.Generic.IEnumerable<InspectionWidget.Planning.CaptureRecord> records,
+            InspectionWidget.Storage.OwnedFileVerifier verifier,
+            System.DateTime date,
+            string defaultOutputPath)
+        {
+            _rootPath = rootPath;
+            _records = records != null
+                ? new System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord>(records)
+                : new System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord>();
+            _verifier = verifier;
+            _date = date;
+
+            Text = "打包今日截图 ZIP 预览";
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(560, 420);
+            BackColor = UiTheme.PageBackColor;
+            Font = UiTheme.BodyFont;
+
+            var host = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.PageBackColor,
+                Padding = new Padding(14)
+            };
+            var card = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = UiTheme.CardBackColor,
+                Padding = new Padding(14)
+            };
+            card.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var p = (Panel)sender;
+                using (var pen = new Pen(UiTheme.BorderColor, 1f))
+                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+            };
+
+            _summaryLabel = new Label
+            {
+                Location = new Point(14, 12),
+                Size = new Size(504, 38),
+                Font = UiTheme.BodyBoldFont,
+                ForeColor = UiTheme.PrimaryTextColor,
+                BackColor = UiTheme.CardBackColor
+            };
+
+            var outCaption = new Label
+            {
+                Text = "输出 ZIP 路径（禁止保存到截图源目录内）：",
+                Location = new Point(14, 54),
+                Size = new Size(400, 20),
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.SecondaryTextColor,
+                BackColor = UiTheme.CardBackColor
+            };
+            _outputPathBox = new TextBox
+            {
+                Text = defaultOutputPath ?? string.Empty,
+                Location = new Point(14, 76),
+                Width = 416,
+                Font = UiTheme.SmallFont,
+                AccessibleName = "输出 ZIP 路径"
+            };
+            var browseBtn = UiTheme.SecondaryButton("浏览…");
+            browseBtn.Location = new Point(438, 73);
+            DialogCardHelper.FitButton(browseBtn, 1.0);
+            browseBtn.Click += delegate
+            {
+                using (var sfd = new SaveFileDialog())
+                {
+                    sfd.Filter = "ZIP 压缩包 (*.zip)|*.zip";
+                    sfd.FileName = System.IO.Path.GetFileName(_outputPathBox.Text);
+                    if (sfd.ShowDialog(this) == DialogResult.OK)
+                        _outputPathBox.Text = sfd.FileName;
+                }
+            };
+
+            var listCaption = new Label
+            {
+                Text = "纳入与排除明细：",
+                Location = new Point(14, 114),
+                Size = new Size(400, 20),
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.SecondaryTextColor,
+                BackColor = UiTheme.CardBackColor
+            };
+            _detailsBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                Location = new Point(14, 136),
+                Size = new Size(504, 186),
+                Font = UiTheme.SmallFont,
+                BackColor = UiTheme.PageBackColor,
+                AccessibleName = "打包明细清单"
+            };
+
+            card.Controls.Add(_summaryLabel);
+            card.Controls.Add(outCaption);
+            card.Controls.Add(_outputPathBox);
+            card.Controls.Add(browseBtn);
+            card.Controls.Add(listCaption);
+            card.Controls.Add(_detailsBox);
+            host.Controls.Add(card);
+
+            var buttons = DialogCardHelper.CreateButtonDock();
+            _exportButton = UiTheme.PrimaryButton("开始打包");
+            _exportButton.Margin = new Padding(0);
+            _exportButton.DialogResult = DialogResult.OK;
+            DialogCardHelper.FitButton(_exportButton, 1.0);
+
+            var cancel = UiTheme.SecondaryButton("取消");
+            cancel.Margin = new Padding(0, 0, 8, 0);
+            cancel.DialogResult = DialogResult.Cancel;
+            DialogCardHelper.FitButton(cancel, 1.0);
+
+            buttons.Controls.Add(_exportButton);
+            buttons.Controls.Add(cancel);
+            Controls.Add(host);
+            Controls.Add(buttons);
+            AcceptButton = _exportButton;
+            CancelButton = cancel;
+
+            _outputPathBox.TextChanged += delegate { RefreshPreview(); };
+            RefreshPreview();
+        }
+
+        private void RefreshPreview()
+        {
+            var preview = InspectionWidget.Storage.DailyZipExporter.PreviewExport(
+                _rootPath, _records, _verifier, _date, _outputPathBox.Text.Trim());
+            var sb = new System.Text.StringBuilder();
+            if (!string.IsNullOrEmpty(preview.Error))
+            {
+                _summaryLabel.Text = "不可打包：" + preview.Error;
+                _summaryLabel.ForeColor = UiTheme.ErrorColor;
+            }
+            else
+            {
+                _summaryLabel.Text = "将纳入 " + preview.Included.Count + " 张已核验截图，排除 " + preview.Excluded.Count + " 项。";
+                _summaryLabel.ForeColor = UiTheme.SuccessColor;
+            }
+            for (int i = 0; i < preview.Included.Count; i++)
+            {
+                var item = preview.Included[i];
+                sb.AppendLine("[纳入] " + item.EntryName + " (" + item.LengthBytes + " B)");
+            }
+            for (int i = 0; i < preview.Excluded.Count; i++)
+            {
+                var item = preview.Excluded[i];
+                sb.AppendLine("[排除] " + item.EntryName + " — " + item.Reason);
+            }
+            _detailsBox.Text = sb.ToString();
+            _exportButton.Enabled = preview.CanExport;
+        }
+    }
 }

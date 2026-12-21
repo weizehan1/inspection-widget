@@ -14,6 +14,8 @@ using InspectionWidget.Planning;
 using InspectionWidget.Presentation.Controls;
 using InspectionWidget.Presentation.Layout;
 using InspectionWidget.Presentation.Visual;
+using InspectionWidget.Storage;
+using ConfigSaveResult = InspectionWidget.Config.SaveResult;
 using IClock = InspectionWidget.Storage.IClock;
 using InspectionFolderNavigator = InspectionWidget.Storage.InspectionFolderNavigator;
 using ScreenshotSaver = InspectionWidget.Storage.ScreenshotSaver;
@@ -135,6 +137,7 @@ namespace InspectionWidget
         /// </summary>
         private sealed class CaptureRequest
         {
+            public string DeviceId;
             public string Device;
             public string RootPath;
             public DateTime Date;
@@ -142,10 +145,17 @@ namespace InspectionWidget
             // 日期文件夹名模式快照（v1.0.2）：与 Date 同刻固定，保存/重试共用
             public string FolderPattern;
             public InspectionPlanToken PlanToken;
+            public CaptureTxOperationType OperationType;
+            public string TargetCaptureId;
+            public int ExpectedRevision;
         }
 
         private readonly IClock _clock;
         private readonly ScreenshotSaver _saver = new ScreenshotSaver();
+        private OwnedFileVerifier _ownedVerifier;
+        private CaptureTransactionStore _txStore;
+        private CaptureCoordinator _coordinator;
+        private CaptureRecord _recaptureTarget;
         private CaptureRequest _currentRequest;
         // 保存失败待重试的图与其请求：Saver 不释放传入 Bitmap，所有权在本方；
         // 新一次截图开始时若仍未处理，先 Dispose 旧图（见 OnTargetResolved）；
@@ -165,8 +175,14 @@ namespace InspectionWidget
         private double _animatedPlanRatio;
         private string _lastSavedDevice;
         private string _lastSavedPath;
+        private DateTime _lastSavedDate;
+        private string _lastSavedCaptureId;
+        private int _lastSavedRevision;
         private bool _privacyMode;
         private bool _recaptureModeActive;
+        private string _focusedDeviceId;
+        private readonly Dictionary<string, Size> _textMeasureCache = new Dictionary<string, Size>(StringComparer.Ordinal);
+        private double _textMeasureCacheScale = -1.0;
 
         public bool PrivacyMode
         {
@@ -240,6 +256,19 @@ namespace InspectionWidget
         private Panel _deviceHeaderPanel;
         private Label _deviceHeaderLabel;
         private Label _deviceSubLabel;
+        private Panel _focusCardPanel;
+        private Label _focusTitleLabel;
+        private Label _focusBadgeLabel;
+        private Label _focusDeviceLabel;
+        private Label _focusNextLabel;
+        private Label _focusWarningLabel;
+        private Button _focusCaptureButton;
+        private Button _focusLinkButton;
+        private Button _focusCredCopyButton;
+        private Button _focusCredPasteButton;
+        private Button _focusPrevButton;
+        private Button _focusSkipButton;
+        private Button _focusNextButton;
         private Panel _credentialHeaderPanel;
         private Label _credentialHeaderLabel;
         private Label _credentialSubLabel;
@@ -252,6 +281,7 @@ namespace InspectionWidget
         private Panel _deviceZonePanel;
         private Panel _bottomPanel;
         private Button _usbSyncButton;
+        private Button _exportZipButton;
         private ContextMenuStrip _usbSyncMenu;
         private Button _openFolderButton;
         private Label _feedbackLabel;
@@ -636,6 +666,16 @@ namespace InspectionWidget
             _session = new InspectionSessionController(
                 _clock, _stateMachine, _progressStore, _config, _folderNavigator);
 
+            // 初始化受保护归属验证器（生产强制 DPAPI）、事务日志与协调器（P0-01 / P0-04 / P0-05 / P0-06）
+            string appDataDir = Path.GetDirectoryName(_progressStore.Path) ?? Path.GetTempPath();
+            ICredentialProtector txProtector = _protector ?? new DpapiProtector();
+            _ownedVerifier = new OwnedFileVerifier(Path.Combine(appDataDir, "ownership.ledger.dat"), txProtector);
+            _txStore = new CaptureTransactionStore(Path.Combine(appDataDir, "capture-tx.journal.json"), _ownedVerifier, _clock);
+            _coordinator = new CaptureCoordinator(_txStore, _clock);
+            _session.AttachCoordinator(_coordinator);
+            _privacyMode = _config.PrivacyMode;
+            List<string> recoveryWarnings = _coordinator.RunRecoveryOnStartup(_config.RootPath);
+
             BuildStaticLayout();
             BuildTrayIcon();
             RebuildClipboardGuard();
@@ -657,6 +697,10 @@ namespace InspectionWidget
             }
             else if (_deviceListError == null && _session.HasProgressError)
                 ShowProgressErrorFeedback();
+            else if (recoveryWarnings.Count > 0)
+                ShowPersistentFeedback(recoveryWarnings[0], WarningColor);
+            else if (!string.IsNullOrEmpty(_session.MigrationWarning))
+                ShowFeedback(_session.MigrationWarning, false);
 
             _dayRolloverTimer = new Timer { Interval = 30000 };
             _dayRolloverTimer.Tick += OnDayRolloverTick;
@@ -1096,6 +1140,10 @@ namespace InspectionWidget
             _planCardPanel.Controls.Add(_planDisabledHintLabel);
             _scrollHost.Controls.Add(_planCardPanel);
 
+            // 当前焦点任务区（连续巡检流，P0-03）：自动聚焦当前未点与下一台预览
+            BuildFocusTaskCard(font11, font12, font12Bold, font13Bold);
+            _scrollHost.Controls.Add(_focusCardPanel);
+
             // 3. 凭据区（整行点击折叠，两列快捷复制）
             _credentialHeaderPanel = new Panel { BackColor = PanelBackColor, Size = new Size(PanelLayout.SchemeBPanelWidth, 22) };
             var credentialHeaderLabel = _credentialHeaderLabel = new Label
@@ -1214,12 +1262,20 @@ namespace InspectionWidget
                 UseCompatibleTextRendering = false,
                 BackColor = SurfaceColor,
                 ForeColor = PrimaryTextColor,
+                Padding = new Padding(M(16), 0, 0, 0),
                 Cursor = Cursors.Hand,
                 AccessibleName = "从U盘目录增量同步今日巡检文件"
             };
-            _usbSyncButton.FlatAppearance.BorderColor = BorderColor;
+            _usbSyncButton.FlatAppearance.BorderColor = UiTheme.ControlBorderColor;
             _usbSyncButton.FlatAppearance.BorderSize = 1;
             _usbSyncButton.FlatAppearance.MouseOverBackColor = UiTheme.NavHoverBackColor;
+            _usbSyncButton.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var btn = (Button)sender;
+                int s = Math.Max(12, M(14));
+                VectorIcons.Draw(e.Graphics, VectorIconKind.Usb,
+                    new Rectangle(M(8), (btn.Height - s) / 2, s, s), SecondaryTextColor, 1.5f);
+            };
             _usbSyncButton.Click += OnUsbSyncClicked;
             _usbSyncMenu = new ContextMenuStrip();
             var setUsbItem = new ToolStripMenuItem("设置 U盘目录…");
@@ -1229,6 +1285,30 @@ namespace InspectionWidget
             _usbSyncMenu.Items.Add(setUsbItem);
             _usbSyncMenu.Items.Add(clearUsbItem);
             _usbSyncButton.ContextMenuStrip = _usbSyncMenu;
+
+            _exportZipButton = new Button
+            {
+                Text = "打包今日截图",
+                Font = font12,
+                FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
+                BackColor = SurfaceColor,
+                ForeColor = PrimaryTextColor,
+                Padding = new Padding(M(16), 0, 0, 0),
+                Cursor = Cursors.Hand,
+                AccessibleName = "预览并打包今日已核验截图为 ZIP"
+            };
+            _exportZipButton.FlatAppearance.BorderColor = UiTheme.ControlBorderColor;
+            _exportZipButton.FlatAppearance.BorderSize = 1;
+            _exportZipButton.FlatAppearance.MouseOverBackColor = UiTheme.NavHoverBackColor;
+            _exportZipButton.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var btn = (Button)sender;
+                int s = Math.Max(12, M(14));
+                VectorIcons.Draw(e.Graphics, VectorIconKind.Zip,
+                    new Rectangle(M(8), (btn.Height - s) / 2, s, s), AccentColor, 1.5f);
+            };
+            _exportZipButton.Click += OnExportZipClicked;
 
             _openFolderButton = new Button
             {
@@ -1265,6 +1345,7 @@ namespace InspectionWidget
             _rootLabel.Click += OnRootLabelClicked;
             bottomPanel.Controls.Add(_feedbackLabel);
             bottomPanel.Controls.Add(_usbSyncButton);
+            bottomPanel.Controls.Add(_exportZipButton);
             bottomPanel.Controls.Add(_openFolderButton);
             bottomPanel.Controls.Add(_rootLabel);
             _reviewStrip = new ReviewStrip(CurrentMetrics);
@@ -1339,12 +1420,35 @@ namespace InspectionWidget
 
             WindowMetrics metrics = CurrentMetrics;
             int actionRowY = M(32);
-            int actionRowH = Math.Max(metrics.CompactButtonHeight, TextMetrics.MeasureButtonSize("从 U盘同步", Font12, metrics, true).Height);
-            _usbSyncButton.Font = Font12;
-            _usbSyncButton.Size = new Size(fullContent, actionRowH);
-            _usbSyncButton.Location = new Point(margin, actionRowY);
+            int gap = M(6);
+            int usbMinW = TextMetrics.MeasureButtonSize("从 U盘同步", Font12, metrics, true, 1, M(16), 0).Width;
+            int zipMinW = TextMetrics.MeasureButtonSize("打包今日截图", Font12, metrics, true, 1, M(16), 0).Width;
+            int actionRowH = Math.Max(metrics.CompactButtonHeight,
+                Math.Max(
+                    TextMetrics.MeasureButtonSize("从 U盘同步", Font12, metrics, true, 1, M(16), 0).Height,
+                    TextMetrics.MeasureButtonSize("打包今日截图", Font12, metrics, true, 1, M(16), 0).Height));
+            int halfW = Math.Max(M(80), (fullContent - gap) / 2);
+            int rightW = Math.Max(M(80), fullContent - gap - halfW);
 
-            int openRowY = actionRowY + actionRowH + M(6);
+            _usbSyncButton.Font = Font12;
+            _usbSyncButton.Padding = new Padding(M(16), 0, 0, 0);
+            _exportZipButton.Font = Font12;
+            _exportZipButton.Padding = new Padding(M(16), 0, 0, 0);
+
+            int openRowY;
+            if (halfW >= usbMinW && rightW >= zipMinW)
+            {
+                _usbSyncButton.Bounds = new Rectangle(margin, actionRowY, halfW, actionRowH);
+                _exportZipButton.Bounds = new Rectangle(margin + halfW + gap, actionRowY, rightW, actionRowH);
+                openRowY = actionRowY + actionRowH + M(6);
+            }
+            else
+            {
+                _usbSyncButton.Bounds = new Rectangle(margin, actionRowY, fullContent, actionRowH);
+                _exportZipButton.Bounds = new Rectangle(margin, actionRowY + actionRowH + gap, fullContent, actionRowH);
+                openRowY = _exportZipButton.Bottom + M(6);
+            }
+
             int openRowH = Math.Max(metrics.StandardButtonHeight, TextMetrics.MeasureButtonSize("打开巡检文件夹", Font13Bold, metrics, false, 0, M(22), M(26)).Height);
             _openFolderButton.Font = Font13Bold;
             _openFolderButton.Size = new Size(fullContent, openRowH);
@@ -1402,11 +1506,98 @@ namespace InspectionWidget
             return ComputePlanCardLayout(cardWidth).CardHeight;
         }
 
+        private Size MeasureSingleLineCached(string key, string text, Font font)
+        {
+            double s = ScaleFactor;
+            if (Math.Abs(_textMeasureCacheScale - s) > 0.0005)
+            {
+                _textMeasureCache.Clear();
+                _textMeasureCacheScale = s;
+            }
+            string cacheKey = key + "|" + (text ?? string.Empty);
+            Size cached;
+            if (_textMeasureCache.TryGetValue(cacheKey, out cached))
+                return cached;
+            cached = TextMetrics.MeasureSingleLine(text, font);
+            _textMeasureCache[cacheKey] = cached;
+            return cached;
+        }
+
+        private sealed class ButtonGridLayoutPlan
+        {
+            public bool SingleColumn;
+            public int RowHeight;
+            public int TotalHeight;
+            public int ColWidth;
+            public int RightColWidth;
+        }
+
+        /// <summary>单双列按钮网格单一布局测量源（P1-01）：测量高度与实际排版共用此结果。</summary>
+        private ButtonGridLayoutPlan MeasureButtonGridLayout(List<Control> items, int innerWidth, int baseRowHeight, int gap)
+        {
+            var plan = new ButtonGridLayoutPlan();
+            if (items == null || items.Count == 0)
+            {
+                plan.RowHeight = baseRowHeight;
+                plan.TotalHeight = 0;
+                return plan;
+            }
+            if (items.Count == 1 && !(items[0] is Button))
+            {
+                plan.RowHeight = baseRowHeight;
+                plan.TotalHeight = baseRowHeight;
+                plan.ColWidth = innerWidth;
+                plan.RightColWidth = innerWidth;
+                return plan;
+            }
+
+            WindowMetrics metrics = CurrentMetrics;
+            int colW = Math.Max(M(60), (innerWidth - gap) / 2);
+            int rightColW = Math.Max(M(60), innerWidth - gap - colW);
+            bool singleColumn = false;
+            int minH = Math.Max(baseRowHeight, metrics.CompactButtonHeight);
+            int reserveRight = M(20);
+            int extraLeft = M(4);
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var btn = items[i] as Button;
+                if (btn != null)
+                {
+                    btn.UseCompatibleTextRendering = false;
+                    Size textSz = MeasureSingleLineCached(btn.Font.Size.ToString("F1"), btn.Text ?? string.Empty, btn.Font);
+                    int neededW = textSz.Width + metrics.ButtonPaddingX * 2 + 2 + WindowMetrics.ButtonFocusReserve + extraLeft + reserveRight;
+                    int neededH = Math.Max(metrics.CompactButtonHeight, textSz.Height + metrics.ButtonPaddingY * 2 + 2);
+                    if (neededH > minH) minH = neededH;
+                    if (neededW > colW && innerWidth >= neededW)
+                        singleColumn = true;
+                }
+            }
+
+            plan.SingleColumn = singleColumn;
+            plan.RowHeight = minH;
+            plan.ColWidth = colW;
+            plan.RightColWidth = rightColW;
+            int rows = singleColumn ? items.Count : (items.Count + 1) / 2;
+            plan.TotalHeight = rows * minH + Math.Max(0, rows - 1) * gap;
+            return plan;
+        }
+
         private int ComputeQuickLinksHeight()
+        {
+            return ComputeQuickLinksHeight(ContentWidthNow);
+        }
+
+        private int ComputeQuickLinksHeight(int innerWidth)
         {
             int enabledCount = CountEnabledQuickLinks();
             if (enabledCount <= 0)
                 return M(34);
+            if (_quickLinkControls.Count > 0)
+            {
+                return MeasureButtonGridLayout(_quickLinkControls, innerWidth,
+                    M(PanelLayout.SchemeBQuickLinkHeight), M(PanelLayout.SchemeBQuickLinkGap)).TotalHeight;
+            }
             int rows = (enabledCount + 1) / 2;
             return rows * M(PanelLayout.SchemeBQuickLinkHeight)
                 + (rows - 1) * M(PanelLayout.SchemeBQuickLinkGap);
@@ -1414,11 +1605,21 @@ namespace InspectionWidget
 
         private int ComputeCredentialsZoneHeight()
         {
+            return ComputeCredentialsZoneHeight(ContentWidthNow);
+        }
+
+        private int ComputeCredentialsZoneHeight(int innerWidth)
+        {
             if (_config != null && _config.IsCredentialCollapsed)
                 return 0;
             int count = _config != null && _config.Credentials != null ? _config.Credentials.Count : 0;
             if (count <= 0)
                 return M(34);
+            if (_credentialControls.Count > 0)
+            {
+                return MeasureButtonGridLayout(_credentialControls, innerWidth,
+                    M(PanelLayout.SchemeBCredentialHeight), M(PanelLayout.SchemeBCredentialGap)).TotalHeight;
+            }
             int rows = (count + 1) / 2;
             return rows * M(PanelLayout.SchemeBCredentialHeight)
                 + (rows - 1) * M(PanelLayout.SchemeBCredentialGap);
@@ -1464,15 +1665,21 @@ namespace InspectionWidget
 
         private int ComputeScrollContentHeight()
         {
+            return ComputeScrollContentHeight(ContentWidthNow);
+        }
+
+        private int ComputeScrollContentHeight(int innerWidth)
+        {
             int headerH = M(22);
-            int quickH = ComputeQuickLinksHeight();
-            int planH = ComputePlanCardHeight();
-            int credH = ComputeCredentialsZoneHeight();
-            int devH = ComputeDevicesZoneHeight();
+            int quickH = ComputeQuickLinksHeight(innerWidth);
+            int planH = ComputePlanCardHeight(innerWidth);
+            int focusH = ComputeFocusTaskCardHeight(innerWidth);
+            int credH = ComputeCredentialsZoneHeight(innerWidth);
+            int devH = ComputeDevicesZoneHeight(innerWidth);
 
             int y = M(8);
             y += headerH + M(4) + quickH + M(10);
-            y += planH + M(10);
+            y += planH + (focusH > 0 ? M(8) + focusH : 0) + M(10);
             y += headerH + (credH > 0 ? M(4) + credH : 0) + M(10);
             y += headerH + (devH > 0 ? M(4) + devH : 0) + M(10);
             return y;
@@ -1483,8 +1690,12 @@ namespace InspectionWidget
             int bottomHeight = _bottomPanel != null && _bottomPanel.Height > 0
                 ? _bottomPanel.Height
                 : M(PanelLayout.SchemeBFooterHeight);
+            int stripH = (_reviewStrip != null && _reviewStrip.Visible)
+                ? _reviewStrip.ComputeDesiredHeight(PanelWidthNow)
+                : 0;
             int natural = M(PanelLayout.SchemeBHeaderHeight)
-                + ComputeScrollContentHeight()
+                + ComputeScrollContentHeight(ContentWidthNow)
+                + stripH
                 + bottomHeight;
             int workingHeight = Screen.FromControl(this).WorkingArea.Height;
             return PanelLayout.ClampHeight(natural, workingHeight, M(8));
@@ -1502,9 +1713,10 @@ namespace InspectionWidget
                 ? _reviewStrip.ComputeDesiredHeight(w)
                 : 0;
             int scrollHeight = Math.Max(0, ClientSize.Height - titleHeight - bottomHeight - stripH);
-            int totalContentHeight = ComputeScrollContentHeight();
-            bool needsVScroll = totalContentHeight > scrollHeight;
             int margin = M(SideMargin);
+            int probeInnerW = Math.Max(M(180), w - margin * 2);
+            int totalContentHeight = ComputeScrollContentHeight(probeInnerW);
+            bool needsVScroll = totalContentHeight > scrollHeight;
             int hostWidth = w - (needsVScroll ? SystemInformation.VerticalScrollBarWidth : 0);
             int innerWidth = Math.Max(M(180), hostWidth - margin * 2);
 
@@ -1518,7 +1730,7 @@ namespace InspectionWidget
             _quickLinkSubLabel.Location = new Point(Math.Max(margin, hostWidth - margin - _quickLinkSubLabel.Width), M(3));
             y += headerH + M(4);
 
-            int quickH = ComputeQuickLinksHeight();
+            int quickH = ComputeQuickLinksHeight(innerWidth);
             int quickZoneY = y;
             _quickLinkZonePanel.Size = new Size(hostWidth, quickH);
             LayoutTwoColumnControls(_quickLinkControls, _quickLinkZonePanel, innerWidth,
@@ -1530,7 +1742,24 @@ namespace InspectionWidget
             int planCardY = y;
             _planCardPanel.Size = new Size(innerWidth, planH);
             ApplyPlanCardLayout(planLayout);
-            y += planH + M(10);
+            y += planH;
+
+            int focusH = ComputeFocusTaskCardHeight(innerWidth);
+            int focusCardY = y;
+            if (_focusCardPanel != null)
+            {
+                bool showFocus = focusH > 0;
+                _focusCardPanel.Visible = showFocus;
+                if (showFocus)
+                {
+                    y += M(8);
+                    focusCardY = y;
+                    _focusCardPanel.Size = new Size(innerWidth, focusH);
+                    LayoutFocusTaskCard(innerWidth);
+                    y += focusH;
+                }
+            }
+            y += M(10);
 
             int credHeaderY = y;
             _credentialHeaderPanel.Size = new Size(hostWidth, headerH);
@@ -1539,7 +1768,7 @@ namespace InspectionWidget
             PositionCredentialSubLabel();
             y += headerH;
 
-            int credH = ComputeCredentialsZoneHeight();
+            int credH = ComputeCredentialsZoneHeight(innerWidth);
             if (credH > 0) y += M(4);
             int credZoneY = y;
             _credentialZonePanel.Size = new Size(hostWidth, credH);
@@ -1578,11 +1807,11 @@ namespace InspectionWidget
                 int offsetX = _scrollHost.AutoScrollPosition.X;
                 int offsetY = _scrollHost.AutoScrollPosition.Y;
 
-                // _scrollHost 为 AutoScroll 容器：重排其直接子控件必须计入当前滚动偏移，
-                // 嵌套子容器内部（AutoScroll=false）保持相对自身局部坐标。
                 _quickLinkHeaderPanel.Location = new Point(offsetX, quickHeaderY + offsetY);
                 _quickLinkZonePanel.Location = new Point(offsetX, quickZoneY + offsetY);
                 _planCardPanel.Location = new Point(margin + offsetX, planCardY + offsetY);
+                if (_focusCardPanel != null && _focusCardPanel.Visible)
+                    _focusCardPanel.Location = new Point(margin + offsetX, focusCardY + offsetY);
                 _credentialHeaderPanel.Location = new Point(offsetX, credHeaderY + offsetY);
                 _credentialZonePanel.Location = new Point(offsetX, credZoneY + offsetY);
                 _deviceHeaderPanel.Location = new Point(offsetX, devHeaderY + offsetY);
@@ -1665,46 +1894,30 @@ namespace InspectionWidget
                 items[0].Location = new Point(margin, 0);
                 return;
             }
-            WindowMetrics metrics = CurrentMetrics;
-            int colW = Math.Max(M(60), (innerWidth - gap) / 2);
-            int rightColW = Math.Max(M(60), innerWidth - gap - colW);
-            bool singleColumn = false;
-            int minH = Math.Max(rowHeight, metrics.CompactButtonHeight);
-            for (int i = 0; i < items.Count; i++)
-            {
-                var btn = items[i] as Button;
-                if (btn != null)
-                {
-                    btn.UseCompatibleTextRendering = false;
-                    int reserveRight = M(20);
-                    Size needed = TextMetrics.MeasureButtonSize(
-                        btn.Text ?? string.Empty, btn.Font, metrics, true, 1, M(4), reserveRight);
-                    if (needed.Height > minH) minH = needed.Height;
-                    if (needed.Width > colW && innerWidth >= needed.Width)
-                        singleColumn = true;
-                }
-            }
-            if (singleColumn)
+            ButtonGridLayoutPlan plan = MeasureButtonGridLayout(items, innerWidth, rowHeight, gap);
+            if (plan.SingleColumn)
             {
                 for (int i = 0; i < items.Count; i++)
                 {
-                    items[i].Size = new Size(innerWidth, minH);
-                    items[i].Location = new Point(margin, i * (minH + gap));
+                    items[i].Size = new Size(innerWidth, plan.RowHeight);
+                    items[i].Location = new Point(margin, i * (plan.RowHeight + gap));
                 }
                 if (host != null)
-                    host.Height = items.Count * minH + Math.Max(0, items.Count - 1) * gap;
+                    host.Height = plan.TotalHeight;
                 return;
             }
             for (int i = 0; i < items.Count; i++)
             {
                 int col = i % 2;
                 int row = i / 2;
-                int x = col == 0 ? margin : (margin + colW + gap);
-                int w = col == 0 ? colW : rightColW;
-                int y = row * (minH + gap);
-                items[i].Size = new Size(w, minH);
+                int x = col == 0 ? margin : (margin + plan.ColWidth + gap);
+                int w = col == 0 ? plan.ColWidth : plan.RightColWidth;
+                int y = row * (plan.RowHeight + gap);
+                items[i].Size = new Size(w, plan.RowHeight);
                 items[i].Location = new Point(x, y);
             }
+            if (host != null)
+                host.Height = plan.TotalHeight;
         }
 
         private void LayoutDeviceZoneInner(int innerWidth)
@@ -2064,35 +2277,9 @@ namespace InspectionWidget
 
         private void PaintCollapseChevron(Graphics g, int width, int height, Color color, bool collapsed)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float stroke = Math.Max(1.3f, (float)(1.4 * ScaleFactor));
-            float cx = width / 2f;
-            float cy = height / 2f;
-            float arm = Math.Max(2.5f, (float)(3.0 * ScaleFactor));
-            using (var pen = new Pen(color, stroke))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
-                if (collapsed)
-                {
-                    g.DrawLines(pen, new[]
-                    {
-                        new PointF(cx - arm * 0.5f, cy - arm),
-                        new PointF(cx + arm * 0.6f, cy),
-                        new PointF(cx - arm * 0.5f, cy + arm)
-                    });
-                }
-                else
-                {
-                    g.DrawLines(pen, new[]
-                    {
-                        new PointF(cx - arm, cy - arm * 0.45f),
-                        new PointF(cx, cy + arm * 0.6f),
-                        new PointF(cx + arm, cy - arm * 0.45f)
-                    });
-                }
-            }
+            int size = Math.Max(12, M(14));
+            var rect = new Rectangle((width - size) / 2, (height - size) / 2, size, size);
+            VectorIcons.Draw(g, collapsed ? VectorIconKind.ChevronRight : VectorIconKind.ChevronDown, rect, color, 1.5f);
         }
 
         private void PaintExternalLinkIcon(Graphics g, int width, int height, Color color)
@@ -2132,43 +2319,14 @@ namespace InspectionWidget
 
         private void PaintFolderOrExternalIcon(Graphics g, int width, int height, Color color, bool isWarning)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            int size = Math.Max(10, M(11));
-            int right = width - M(14);
-            int left = right - size;
-            int top = (height - size) / 2;
-            int bottom = top + size;
-            int midY = top + size / 2;
-            float stroke = Math.Max(1.4f, (float)(1.5 * ScaleFactor));
-            using (var pen = new Pen(color, stroke))
+            int size = Math.Max(12, M(15));
+            var leftRect = new Rectangle(M(10), (height - size) / 2, size, size);
+            VectorIcons.Draw(g, isWarning ? VectorIconKind.Warning : VectorIconKind.Folder, leftRect, color, 1.5f);
+            if (!isWarning)
             {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
-                if (isWarning)
-                {
-                    // 警示感叹号圈（使用 FillEllipse 画底部圆点，避免 0 长度线段在不同 GDI+ 缩放下丢失）
-                    g.DrawEllipse(pen, left, top, size, size);
-                    float cx = left + size / 2f;
-                    g.DrawLine(pen, cx, top + M(2), cx, bottom - Math.Max(3.5f, M(4)));
-                    float dotD = Math.Max(1.8f, (float)(1.8 * ScaleFactor));
-                    using (var dotBrush = new SolidBrush(color))
-                    {
-                        g.FillEllipse(dotBrush, cx - dotD / 2f, bottom - dotD - Math.Max(1f, M(1)), dotD, dotD);
-                    }
-                }
-                else
-                {
-                    // 右指箭头（表示打开外部目录）
-                    g.DrawLine(pen, left, midY, right, midY);
-                    int head = Math.Max(3, M(4));
-                    g.DrawLines(pen, new[]
-                    {
-                        new Point(right - head, midY - head),
-                        new Point(right, midY),
-                        new Point(right - head, midY + head)
-                    });
-                }
+                int rSize = Math.Max(10, M(12));
+                var rightRect = new Rectangle(width - M(10) - rSize, (height - rSize) / 2, rSize, rSize);
+                VectorIcons.Draw(g, VectorIconKind.ChevronRight, rightRect, color, 1.5f);
             }
         }
 
@@ -2217,6 +2375,526 @@ namespace InspectionWidget
                 _planRecoveryButton.Text = _session.IsProgressProtected ? "恢复进度" : "重试保存";
                 _rootToolTip.SetToolTip(_planRecoveryButton, _session.ProgressError ?? string.Empty);
             }
+            RefreshFocusTaskCard();
+        }
+
+        private void BuildFocusTaskCard(Font font11, Font font12, Font font12Bold, Font font13Bold)
+        {
+            _focusCardPanel = new Panel
+            {
+                BackColor = CardBackColor,
+                AccessibleName = "当前焦点任务区（连续巡检流）",
+                Visible = false
+            };
+            _focusCardPanel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var p = (Panel)sender;
+                if (p.Width <= 1 || p.Height <= 1) return;
+                using (var pen = new Pen(AccentBorderColor, 1f))
+                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+                using (var bar = new SolidBrush(AccentColor))
+                    e.Graphics.FillRectangle(bar, 0, 0, Math.Max(3, M(3)), p.Height);
+            };
+
+            _focusTitleLabel = new Label
+            {
+                Text = "当前焦点",
+                Font = font11,
+                ForeColor = AccentColor,
+                BackColor = CardBackColor,
+                AutoSize = true
+            };
+            _focusBadgeLabel = new Label
+            {
+                Text = string.Empty,
+                Font = font11,
+                ForeColor = SecondaryTextColor,
+                BackColor = CardBackColor,
+                AutoSize = true,
+                TextAlign = ContentAlignment.MiddleRight
+            };
+            _focusDeviceLabel = new Label
+            {
+                Text = string.Empty,
+                Font = font13Bold,
+                ForeColor = PrimaryTextColor,
+                BackColor = CardBackColor,
+                AutoSize = false,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _focusNextLabel = new Label
+            {
+                Text = string.Empty,
+                Font = font11,
+                ForeColor = WeakTextColor,
+                BackColor = CardBackColor,
+                AutoSize = false,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _focusWarningLabel = new Label
+            {
+                Text = string.Empty,
+                Font = font11,
+                ForeColor = ErrorColor,
+                BackColor = CardBackColor,
+                AutoSize = false,
+                AutoEllipsis = true,
+                Visible = false
+            };
+
+            _focusLinkButton = MakeFocusButton("打开网址", font11, "打开当前设备关联网址", VectorIconKind.Link, AccentColor);
+            _focusLinkButton.Click += OnFocusOpenLinkClicked;
+
+            _focusCredCopyButton = MakeFocusButton("复制凭据", font11, "显式复制当前设备关联凭据", VectorIconKind.Key, SecondaryTextColor);
+            _focusCredCopyButton.Click += delegate { OnFocusCredentialAction(false); };
+
+            _focusCredPasteButton = MakeFocusButton("粘贴凭据", font11, "显式粘贴当前设备关联凭据到前台窗口", VectorIconKind.Key, AccentColor);
+            _focusCredPasteButton.Click += delegate { OnFocusCredentialAction(true); };
+
+            _focusCaptureButton = new Button
+            {
+                Text = "开始截屏",
+                Font = font12Bold,
+                FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
+                BackColor = AccentColor,
+                ForeColor = Color.White,
+                Padding = new Padding(M(16), 0, 0, 0),
+                Cursor = Cursors.Hand,
+                AccessibleName = "截取当前焦点设备屏幕"
+            };
+            _focusCaptureButton.FlatAppearance.BorderSize = 0;
+            _focusCaptureButton.FlatAppearance.MouseOverBackColor = AccentHoverColor;
+            _focusCaptureButton.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                var btn = (Button)sender;
+                int s = Math.Max(12, M(14));
+                VectorIcons.Draw(e.Graphics, VectorIconKind.Camera,
+                    new Rectangle(M(10), (btn.Height - s) / 2, s, s), Color.White, 1.5f);
+            };
+            _focusCaptureButton.Click += delegate
+            {
+                string dev = ResolveFocusedDeviceName();
+                if (!string.IsNullOrEmpty(dev))
+                    OnDeviceRowActivated(dev);
+            };
+
+            _focusPrevButton = MakeFocusButton("上一台", font11, "切换到上一台设备", null, SecondaryTextColor);
+            _focusPrevButton.Click += delegate { MoveFocusTask(-1); };
+            _focusSkipButton = MakeFocusButton("跳过", font11, "跳过当前设备到下一台未点设备", null, SecondaryTextColor);
+            _focusSkipButton.Click += delegate { SkipFocusTask(); };
+            _focusNextButton = MakeFocusButton("下一台", font11, "切换到下一台设备", null, SecondaryTextColor);
+            _focusNextButton.Click += delegate { MoveFocusTask(1); };
+
+            _focusCardPanel.Controls.Add(_focusTitleLabel);
+            _focusCardPanel.Controls.Add(_focusBadgeLabel);
+            _focusCardPanel.Controls.Add(_focusDeviceLabel);
+            _focusCardPanel.Controls.Add(_focusNextLabel);
+            _focusCardPanel.Controls.Add(_focusWarningLabel);
+            _focusCardPanel.Controls.Add(_focusLinkButton);
+            _focusCardPanel.Controls.Add(_focusCredCopyButton);
+            _focusCardPanel.Controls.Add(_focusCredPasteButton);
+            _focusCardPanel.Controls.Add(_focusCaptureButton);
+            _focusCardPanel.Controls.Add(_focusPrevButton);
+            _focusCardPanel.Controls.Add(_focusSkipButton);
+            _focusCardPanel.Controls.Add(_focusNextButton);
+        }
+
+        private Button MakeFocusButton(string text, Font font, string accessibleName, VectorIconKind? icon, Color iconColor)
+        {
+            var btn = new Button
+            {
+                Text = text,
+                Font = font,
+                FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
+                BackColor = PanelBackColor,
+                ForeColor = PrimaryTextColor,
+                Padding = icon.HasValue ? new Padding(M(14), 0, 0, 0) : new Padding(0),
+                Cursor = Cursors.Hand,
+                AccessibleName = accessibleName
+            };
+            btn.FlatAppearance.BorderColor = UiTheme.ControlBorderColor;
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.MouseOverBackColor = SurfaceColor;
+            if (icon.HasValue)
+            {
+                VectorIconKind kind = icon.Value;
+                btn.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    var b = (Button)sender;
+                    int s = Math.Max(11, M(12));
+                    VectorIcons.Draw(e.Graphics, kind,
+                        new Rectangle(M(6), (b.Height - s) / 2, s, s),
+                        b.Enabled ? iconColor : WeakTextColor, 1.5f);
+                };
+            }
+            return btn;
+        }
+
+        private bool ShouldShowFocusTaskCard()
+        {
+            return _session != null
+                && _session.PlanModeEnabled
+                && _session.Plan.TotalCount > 0;
+        }
+
+        private string ResolveFocusedDeviceName()
+        {
+            if (_session == null || _session.Plan.TotalCount == 0)
+                return null;
+
+            IReadOnlyList<string> devices = _session.Plan.Devices;
+            if (!string.IsNullOrEmpty(_focusedDeviceId))
+            {
+                string byId = _session.Plan.FindDeviceNameById(_focusedDeviceId);
+                if (!string.IsNullOrEmpty(byId))
+                {
+                    for (int i = 0; i < devices.Count; i++)
+                    {
+                        if (string.Equals(devices[i], byId, StringComparison.OrdinalIgnoreCase))
+                            return devices[i];
+                    }
+                }
+            }
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (!_session.Plan.IsVisited(devices[i]))
+                {
+                    _focusedDeviceId = _session.Plan.GetOrCreateDeviceId(devices[i]);
+                    return devices[i];
+                }
+            }
+            _focusedDeviceId = _session.Plan.GetOrCreateDeviceId(devices[0]);
+            return devices[0];
+        }
+
+        private void AutoAdvanceFocusToNextUnvisited()
+        {
+            if (_session == null || _session.Plan.TotalCount == 0)
+            {
+                _focusedDeviceId = null;
+                return;
+            }
+            IReadOnlyList<string> devices = _session.Plan.Devices;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (!_session.Plan.IsVisited(devices[i]))
+                {
+                    _focusedDeviceId = _session.Plan.GetOrCreateDeviceId(devices[i]);
+                    return;
+                }
+            }
+        }
+
+        private void MoveFocusTask(int delta)
+        {
+            if (_session == null || _session.Plan.TotalCount == 0) return;
+            IReadOnlyList<string> devices = _session.Plan.Devices;
+            string current = ResolveFocusedDeviceName();
+            int idx = 0;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (string.Equals(devices[i], current, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            int nextIdx = (idx + delta + devices.Count) % devices.Count;
+            _focusedDeviceId = _session.Plan.GetOrCreateDeviceId(devices[nextIdx]);
+            RefreshFocusTaskCard();
+            LayoutSections();
+        }
+
+        private void SkipFocusTask()
+        {
+            if (_session == null || _session.Plan.TotalCount == 0) return;
+            IReadOnlyList<string> devices = _session.Plan.Devices;
+            string current = ResolveFocusedDeviceName();
+            int idx = 0;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (string.Equals(devices[i], current, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            for (int offset = 1; offset <= devices.Count; offset++)
+            {
+                string cand = devices[(idx + offset) % devices.Count];
+                if (!_session.Plan.IsVisited(cand))
+                {
+                    _focusedDeviceId = _session.Plan.GetOrCreateDeviceId(cand);
+                    RefreshFocusTaskCard();
+                    LayoutSections();
+                    return;
+                }
+            }
+            MoveFocusTask(1);
+        }
+
+        private void ResolveDeviceBindings(
+            string deviceName,
+            out QuickLinkEntry link,
+            out CredentialEntry cred,
+            out string warning)
+        {
+            link = null;
+            cred = null;
+            warning = null;
+            if (_config == null || _config.DeviceBindings == null || string.IsNullOrWhiteSpace(deviceName))
+                return;
+
+            DeviceBindingEntry binding = null;
+            for (int i = 0; i < _config.DeviceBindings.Count; i++)
+            {
+                DeviceBindingEntry b = _config.DeviceBindings[i];
+                if (b != null && string.Equals(b.DeviceName, deviceName.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    binding = b;
+                    break;
+                }
+            }
+            if (binding == null) return;
+
+            var warns = new List<string>();
+            if (!string.IsNullOrEmpty(binding.LinkedQuickLinkId) && _config.QuickLinks != null)
+            {
+                for (int i = 0; i < _config.QuickLinks.Count; i++)
+                {
+                    QuickLinkEntry q = _config.QuickLinks[i];
+                    if (q != null && string.Equals(q.Id, binding.LinkedQuickLinkId, StringComparison.Ordinal))
+                    {
+                        if (q.Enabled) link = q;
+                        else warns.Add("绑定网址已禁用");
+                        break;
+                    }
+                }
+                if (link == null && warns.Count == 0)
+                    warns.Add("绑定网址已失效");
+            }
+            if (!string.IsNullOrEmpty(binding.LinkedCredentialId) && _config.Credentials != null)
+            {
+                for (int i = 0; i < _config.Credentials.Count; i++)
+                {
+                    CredentialEntry c = _config.Credentials[i];
+                    if (c != null && string.Equals(c.Id, binding.LinkedCredentialId, StringComparison.Ordinal))
+                    {
+                        if (!c.NeedsReset && !string.IsNullOrEmpty(c.EncryptedSecret))
+                            cred = c;
+                        else
+                            warns.Add("绑定凭据需重设");
+                        break;
+                    }
+                }
+                if (cred == null && !warns.Contains("绑定凭据需重设"))
+                    warns.Add("绑定凭据已失效");
+            }
+            if (warns.Count > 0)
+                warning = string.Join(" · ", warns.ToArray());
+        }
+
+        private void OnFocusOpenLinkClicked(object sender, EventArgs e)
+        {
+            QuickLinkEntry link;
+            CredentialEntry cred;
+            string warning;
+            ResolveDeviceBindings(ResolveFocusedDeviceName(), out link, out cred, out warning);
+            if (link == null)
+            {
+                ShowFeedback(warning ?? "当前设备未关联快捷网址", true);
+                return;
+            }
+            string error;
+            if (!_linkLauncher.TryOpen(link.Url, out error))
+                ShowFeedback("打开关联网址失败：" + error, true);
+        }
+
+        private void OnFocusCredentialAction(bool alsoPaste)
+        {
+            QuickLinkEntry link;
+            CredentialEntry cred;
+            string warning;
+            ResolveDeviceBindings(ResolveFocusedDeviceName(), out link, out cred, out warning);
+            if (cred == null)
+            {
+                ShowFeedback(warning ?? "当前设备未关联可用凭据", true);
+                return;
+            }
+            CopyCredentialEntry(cred, alsoPaste);
+        }
+
+        private void RefreshFocusTaskCard()
+        {
+            if (_focusCardPanel == null || _session == null)
+                return;
+            if (!ShouldShowFocusTaskCard())
+            {
+                _focusCardPanel.Visible = false;
+                return;
+            }
+
+            string current = ResolveFocusedDeviceName();
+            IReadOnlyList<string> devices = _session.Plan.Devices;
+            int idx = 0;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                if (string.Equals(devices[i], current, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            bool visited = _session.Plan.IsVisited(current);
+            string nextPreview = "已无后续设备";
+            if (devices.Count > 1)
+            {
+                for (int offset = 1; offset < devices.Count; offset++)
+                {
+                    string cand = devices[(idx + offset) % devices.Count];
+                    if (!_session.Plan.IsVisited(cand))
+                    {
+                        nextPreview = "下一台：" + cand;
+                        break;
+                    }
+                }
+            }
+
+            _focusBadgeLabel.Text = _session.Plan.IsComplete
+                ? "本轮全部完成"
+                : ("第 " + (idx + 1) + " / " + devices.Count + " 台" + (visited ? " · 已点" : string.Empty));
+            _focusDeviceLabel.Text = current ?? string.Empty;
+            _focusNextLabel.Text = nextPreview;
+
+            QuickLinkEntry link;
+            CredentialEntry cred;
+            string warning;
+            ResolveDeviceBindings(current, out link, out cred, out warning);
+            _focusLinkButton.Enabled = link != null;
+            _focusCredCopyButton.Enabled = cred != null;
+            _focusCredPasteButton.Enabled = cred != null;
+            _focusCaptureButton.Enabled = ScreenshotAvailable && !string.IsNullOrEmpty(current);
+            _focusCaptureButton.Text = visited ? "重新截屏" : "开始截屏";
+
+            if (_rootToolTip != null)
+            {
+                _rootToolTip.SetToolTip(_focusLinkButton, link != null ? link.Url : "在设置-设备中关联快捷网址");
+                _rootToolTip.SetToolTip(_focusCredCopyButton, cred != null ? "复制凭据：" + cred.Title : "在设置-设备中关联凭据");
+                _rootToolTip.SetToolTip(_focusCredPasteButton, cred != null ? "显式粘贴凭据到前台窗口：" + cred.Title : "在设置-设备中关联凭据");
+            }
+
+            if (!string.IsNullOrEmpty(warning))
+            {
+                _focusWarningLabel.Text = warning;
+                _focusWarningLabel.Visible = true;
+            }
+            else
+            {
+                _focusWarningLabel.Text = string.Empty;
+                _focusWarningLabel.Visible = false;
+            }
+        }
+
+        private int ComputeFocusTaskCardHeight(int cardWidth)
+        {
+            if (!ShouldShowFocusTaskCard() || _focusCardPanel == null)
+                return 0;
+            WindowMetrics metrics = CurrentMetrics;
+            int y = M(8);
+            y += M(18) + M(4);
+            y += M(24) + M(2);
+            y += M(16) + M(6);
+            if (_focusWarningLabel != null && _focusWarningLabel.Visible)
+                y += M(16) + M(4);
+            int bindingBtnH = Math.Max(metrics.CompactButtonHeight, M(28));
+            int innerW = Math.Max(M(120), cardWidth - M(24));
+            int gap = M(6);
+            int wLink = TextMetrics.MeasureButtonSize("打开网址", Font11, metrics, true, 1, M(14), 0).Width;
+            int wCopy = TextMetrics.MeasureButtonSize("复制凭据", Font11, metrics, true, 1, M(14), 0).Width;
+            int wPaste = TextMetrics.MeasureButtonSize("粘贴凭据", Font11, metrics, true, 1, M(14), 0).Width;
+            bool wrapBindings = (wLink + wCopy + wPaste + gap * 2) > innerW;
+            y += wrapBindings ? (bindingBtnH * 2 + gap) : bindingBtnH;
+            y += M(6);
+            int ctaH = Math.Max(metrics.StandardButtonHeight, M(34));
+            y += ctaH + M(6);
+            int navH = Math.Max(metrics.CompactButtonHeight, M(28));
+            y += navH + M(8);
+            return y;
+        }
+
+        private void LayoutFocusTaskCard(int cardWidth)
+        {
+            if (_focusCardPanel == null || !ShouldShowFocusTaskCard())
+                return;
+            WindowMetrics metrics = CurrentMetrics;
+            int padL = M(14);
+            int padR = M(12);
+            int innerW = Math.Max(M(120), cardWidth - padL - padR);
+            int gap = M(6);
+            int y = M(8);
+
+            _focusTitleLabel.Font = Font11;
+            _focusBadgeLabel.Font = Font11;
+            _focusDeviceLabel.Font = Font13Bold;
+            _focusNextLabel.Font = Font11;
+            _focusWarningLabel.Font = Font11;
+            _focusLinkButton.Font = Font11;
+            _focusCredCopyButton.Font = Font11;
+            _focusCredPasteButton.Font = Font11;
+            _focusCaptureButton.Font = Font12Bold;
+            _focusPrevButton.Font = Font11;
+            _focusSkipButton.Font = Font11;
+            _focusNextButton.Font = Font11;
+
+            _focusTitleLabel.Location = new Point(padL, y);
+            _focusBadgeLabel.Location = new Point(Math.Max(padL + M(54), cardWidth - padR - _focusBadgeLabel.PreferredWidth), y);
+            y += M(18) + M(4);
+
+            _focusDeviceLabel.Bounds = new Rectangle(padL, y, innerW, M(24));
+            y += M(24) + M(2);
+            _focusNextLabel.Bounds = new Rectangle(padL, y, innerW, M(16));
+            y += M(16) + M(6);
+
+            if (_focusWarningLabel.Visible)
+            {
+                _focusWarningLabel.Bounds = new Rectangle(padL, y, innerW, M(16));
+                y += M(16) + M(4);
+            }
+
+            int bindingBtnH = Math.Max(metrics.CompactButtonHeight, M(28));
+            int wLink = TextMetrics.MeasureButtonSize("打开网址", Font11, metrics, true, 1, M(14), 0).Width;
+            int wCopy = TextMetrics.MeasureButtonSize("复制凭据", Font11, metrics, true, 1, M(14), 0).Width;
+            int wPaste = TextMetrics.MeasureButtonSize("粘贴凭据", Font11, metrics, true, 1, M(14), 0).Width;
+            if ((wLink + wCopy + wPaste + gap * 2) <= innerW)
+            {
+                _focusLinkButton.Bounds = new Rectangle(padL, y, wLink, bindingBtnH);
+                _focusCredCopyButton.Bounds = new Rectangle(_focusLinkButton.Right + gap, y, wCopy, bindingBtnH);
+                _focusCredPasteButton.Bounds = new Rectangle(_focusCredCopyButton.Right + gap, y, Math.Max(wPaste, cardWidth - padR - (_focusCredCopyButton.Right + gap)), bindingBtnH);
+                y += bindingBtnH + M(6);
+            }
+            else
+            {
+                int half = Math.Max(M(60), (innerW - gap) / 2);
+                _focusLinkButton.Bounds = new Rectangle(padL, y, innerW, bindingBtnH);
+                y += bindingBtnH + gap;
+                _focusCredCopyButton.Bounds = new Rectangle(padL, y, half, bindingBtnH);
+                _focusCredPasteButton.Bounds = new Rectangle(padL + half + gap, y, innerW - half - gap, bindingBtnH);
+                y += bindingBtnH + M(6);
+            }
+
+            int ctaH = Math.Max(metrics.StandardButtonHeight, M(34));
+            _focusCaptureButton.Bounds = new Rectangle(padL, y, innerW, ctaH);
+            y += ctaH + M(6);
+
+            int navH = Math.Max(metrics.CompactButtonHeight, M(28));
+            int navW = Math.Max(M(48), (innerW - gap * 2) / 3);
+            _focusPrevButton.Bounds = new Rectangle(padL, y, navW, navH);
+            _focusSkipButton.Bounds = new Rectangle(_focusPrevButton.Right + gap, y, navW, navH);
+            _focusNextButton.Bounds = new Rectangle(_focusSkipButton.Right + gap, y, innerW - navW * 2 - gap * 2, navH);
         }
 
         private bool HasSavedPaths()
@@ -2559,9 +3237,24 @@ namespace InspectionWidget
             captureItem.Click += delegate { OnDeviceRowActivated(device); };
             _deviceRowMenu.Items.Add(captureItem);
 
+            CaptureRecord activeRec = _coordinator != null ? _coordinator.FindLatestActiveForDevice(device) : null;
+            CaptureRecord withdrawnRec = _coordinator != null ? _coordinator.FindLatestWithdrawnForDevice(device) : null;
+
+            if (activeRec != null && !string.IsNullOrWhiteSpace(_config.RootPath) && !string.IsNullOrWhiteSpace(activeRec.RelativePath))
+            {
+                string fullPath;
+                string pErr;
+                if (OwnedFileVerifier.TryResolveSafePath(_config.RootPath, activeRec.RelativePath, out fullPath, out pErr) && File.Exists(fullPath))
+                {
+                    var viewItem = new ToolStripMenuItem("查看原图");
+                    viewItem.Click += delegate { OpenSavedImageFile(fullPath); };
+                    _deviceRowMenu.Items.Add(viewItem);
+                }
+            }
+
             if (widget.Visited)
             {
-                var recapItem = new ToolStripMenuItem("重截「" + device + "」（原图保留至成功）");
+                var recapItem = new ToolStripMenuItem("原位重截「" + device + "」（更新原文件不增编号）");
                 recapItem.Enabled = ScreenshotAvailable;
                 recapItem.Click += delegate { BeginRecaptureForDevice(device); };
                 _deviceRowMenu.Items.Add(recapItem);
@@ -2569,6 +3262,20 @@ namespace InspectionWidget
                 var unmarkItem = new ToolStripMenuItem("撤销已点（仅取消勾选）");
                 unmarkItem.Click += delegate { OnUnmarkDeviceClicked(device); };
                 _deviceRowMenu.Items.Add(unmarkItem);
+
+                if (activeRec != null && activeRec.Ownership == CaptureOwnershipKind.Owned)
+                {
+                    var withdrawItem = new ToolStripMenuItem("撤回并移入备份区…");
+                    withdrawItem.Click += delegate { OnWithdrawDeviceClicked(device, activeRec); };
+                    _deviceRowMenu.Items.Add(withdrawItem);
+                }
+            }
+
+            if (withdrawnRec != null)
+            {
+                var restoreItem = new ToolStripMenuItem("从撤回备份恢复「" + device + "」");
+                restoreItem.Click += delegate { OnRestoreWithdrawnDeviceClicked(device, withdrawnRec); };
+                _deviceRowMenu.Items.Add(restoreItem);
             }
 
             _deviceRowMenu.Items.Add(new ToolStripSeparator());
@@ -3074,6 +3781,153 @@ namespace InspectionWidget
             }
         }
 
+        private void OnWithdrawDeviceClicked(string device, CaptureRecord activeRec)
+        {
+            if (_coordinator == null || activeRec == null || string.IsNullOrEmpty(_config.RootPath))
+                return;
+            string expectedName = Path.GetFileName(activeRec.RelativePath ?? string.Empty);
+            if (string.IsNullOrEmpty(expectedName))
+                return;
+            _modalDialogDepth++;
+            try
+            {
+                using (var dlg = new WithdrawConfirmDialog(device, expectedName))
+                {
+                    if (dlg.ShowDialog(this) != DialogResult.Yes)
+                        return;
+                    if (!string.Equals(dlg.ConfirmedFileName, expectedName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ShowFeedback("文件名确认不匹配，已取消撤回。", true);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                _modalDialogDepth--;
+            }
+
+            CorrectionResult res = _coordinator.WithdrawCapture(
+                activeRec,
+                _config.RootPath,
+                _session != null ? _session.Plan.Date : _clock.Now.Date,
+                delegate(CaptureRecord updated)
+                {
+                    if (_session == null) return true;
+                    string pErr;
+                    _session.Plan.Unmark(device);
+                    _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), updated.Revision, updated.OperationId);
+                    return _session.RetrySaveProgress(out pErr);
+                });
+            if (!res.Success)
+            {
+                ShowPersistentFeedback("撤回失败：" + res.Error, ErrorColor);
+                return;
+            }
+            _thumbCache.RemoveByPrefix(activeRec.CaptureId ?? string.Empty);
+            if (_reviewStrip != null && _reviewStrip.Visible
+                && string.Equals(_reviewStrip.CurrentCaptureId, activeRec.CaptureId, StringComparison.Ordinal))
+                _reviewStrip.Dismiss();
+            RebuildPlanCard();
+            RebuildDeviceButtons();
+            RefreshStateVisuals();
+            ApplyHeightAnchored();
+            ShowSuccessFeedback("已移入撤回备份区（可右键原位恢复）：" + expectedName);
+        }
+
+        private void OnRestoreWithdrawnDeviceClicked(string device, CaptureRecord withdrawnRec)
+        {
+            if (_coordinator == null || withdrawnRec == null || string.IsNullOrEmpty(_config.RootPath))
+                return;
+            DateTime date = _session != null ? _session.Plan.Date : _clock.Now.Date;
+            CorrectionResult res = _coordinator.RestoreWithdrawn(
+                withdrawnRec,
+                _config.RootPath,
+                date,
+                delegate(CaptureRecord updated)
+                {
+                    if (_session == null) return true;
+                    string pErr;
+                    _session.Plan.MarkVisited(device, _session.Plan.CurrentToken);
+                    _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), updated.Revision, updated.OperationId);
+                    return _session.RetrySaveProgress(out pErr);
+                });
+            if (!res.Success)
+            {
+                ShowPersistentFeedback("恢复失败：" + res.Error, ErrorColor);
+                return;
+            }
+            RebuildPlanCard();
+            RebuildDeviceButtons();
+            RefreshStateVisuals();
+            ApplyHeightAnchored();
+            ShowSuccessFeedback("已从撤回备份原位恢复：" + Path.GetFileName(withdrawnRec.RelativePath ?? string.Empty));
+        }
+
+        private void OnExportZipClicked(object sender, EventArgs e)
+        {
+            if (_saveInFlight || IsModalDialogOpen)
+            {
+                ShowFeedback("当前操作忙碌中，请稍候再打包", true);
+                return;
+            }
+            if (_config == null || string.IsNullOrWhiteSpace(_config.RootPath))
+            {
+                ShowFeedback("请先设置截图根目录后再打包今日截图", true);
+                return;
+            }
+            CancelWaitingIfActive();
+            DateTime date = _session != null ? _session.Plan.Date : _clock.Now.Date;
+            string parentDir = Path.GetDirectoryName(Path.GetFullPath(_config.RootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrEmpty(parentDir))
+                parentDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string defaultZip = Path.Combine(parentDir, "巡检截图-" + date.ToString("yyyy-MM-dd") + ".zip");
+            List<CaptureRecord> snapshotRecords = _coordinator != null ? _coordinator.ExportRecords() : new List<CaptureRecord>();
+
+            string chosenOutput = null;
+            _modalDialogDepth++;
+            try
+            {
+                using (var dlg = new DailyZipPreviewDialog(_config.RootPath, snapshotRecords, _ownedVerifier, date, defaultZip))
+                {
+                    if (dlg.ShowDialog(this) != DialogResult.OK)
+                        return;
+                    chosenOutput = dlg.SelectedOutputPath;
+                }
+            }
+            finally
+            {
+                _modalDialogDepth--;
+            }
+
+            if (string.IsNullOrWhiteSpace(chosenOutput))
+                return;
+
+            ShowFeedback("正在校验并打包今日截图…", false);
+            _exportZipButton.Enabled = false;
+            string rootCopy = _config.RootPath;
+            OwnedFileVerifier verifierCopy = _ownedVerifier;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                DailyZipExportResult zipRes = DailyZipExporter.ExportVerifiedManifest(
+                    rootCopy, snapshotRecords, verifierCopy, date, chosenOutput);
+                if (IsDisposed || _formClosing) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (IsDisposed || _formClosing) return;
+                        _exportZipButton.Enabled = true;
+                        if (zipRes.Success)
+                            ShowSuccessFeedback("已打包 " + zipRes.IncludedFileCount + " 张（" + (zipRes.ZipSizeBytes / 1024) + " KB）：" + Path.GetFileName(zipRes.OutputZipPath));
+                        else
+                            ShowPersistentFeedback("打包失败：" + zipRes.Error, ErrorColor);
+                    }));
+                }
+                catch { }
+            });
+        }
+
         private void OnUnmarkDeviceClicked(string device)
         {
             if (_session == null || string.IsNullOrEmpty(device))
@@ -3135,6 +3989,8 @@ namespace InspectionWidget
 
             // 再次点击当前设备取消回 Idle（与 Esc/右键取消路径保持一致，不主动抢焦点）
             _waitingPlanToken = default(InspectionPlanToken);
+            _recaptureModeActive = false;
+            _recaptureTarget = null;
             OnStateChanged();
             SyncRolloverUiIfIdle();
             ShowFeedback("已取消选窗", false);
@@ -3383,7 +4239,20 @@ namespace InspectionWidget
                         _configWriteProtected = false;
                         _configLoadError = null;
                         EnsureConfigLists();
+                        _privacyMode = _config.PrivacyMode;
+                        if (_reviewStrip != null && !_reviewStrip.IsDisposed)
+                            _reviewStrip.PrivacyMode = _privacyMode;
+                        _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_config.ReduceMotion);
                         ReconcilePendingRequestAfterSettings(form.LastAppliedDeviceRenames);
+                        if (_coordinator != null && form.LastAppliedDeviceRenames != null)
+                        {
+                            for (int ri = 0; ri < form.LastAppliedDeviceRenames.Count; ri++)
+                            {
+                                var ren = form.LastAppliedDeviceRenames[ri];
+                                if (ren != null)
+                                    _coordinator.RenameDeviceRecords(ren.OldName, ren.NewName);
+                            }
+                        }
                         string progressErr = null;
                         if (_session != null)
                         {
@@ -3521,7 +4390,7 @@ namespace InspectionWidget
 
                 string prev = _config.UsbSyncRootPath;
                 _config.UsbSyncRootPath = chosen;
-                SaveResult saved = SaveBestEffortResult();
+                ConfigSaveResult saved = SaveBestEffortResult();
                 if (saved == null || !saved.Saved)
                 {
                     _config.UsbSyncRootPath = prev;
@@ -3547,7 +4416,7 @@ namespace InspectionWidget
                 return;
             string prev = _config.UsbSyncRootPath;
             _config.UsbSyncRootPath = null;
-            SaveResult saved = SaveBestEffortResult();
+            ConfigSaveResult saved = SaveBestEffortResult();
             if (saved == null || !saved.Saved)
             {
                 _config.UsbSyncRootPath = prev;
@@ -3885,47 +4754,113 @@ namespace InspectionWidget
                 return;
             _waitingSessionId = 0;
             _waitingPlanToken = default(InspectionPlanToken);
+            _recaptureModeActive = false;
+            _recaptureTarget = null;
             if (_stateMachine.Cancel())
                 OnStateChanged();
         }
 
-        /// <summary>
-        /// 状态变化集中点：刷新视觉，并按状态统一启停钩子（Waiting→Start，其余→Stop）。
-        /// 设备按钮、ExternalClick、Cancel 三条路径都只改状态机再调本方法，防钩子泄漏。
-        /// </summary>
+        private static bool IsTextInputFocused(Control root)
+        {
+            Control current = root;
+            while (current != null)
+            {
+                if (current is TextBoxBase || current is ComboBox)
+                    return true;
+                var grid = current as DataGridView;
+                if (grid != null && grid.IsCurrentCellInEditMode)
+                    return true;
+                var container = current as ContainerControl;
+                if (container == null || container.ActiveControl == null || object.ReferenceEquals(container.ActiveControl, current))
+                    break;
+                current = container.ActiveControl;
+            }
+            return false;
+        }
+
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            // 仅在面板焦点内响应 Ctrl+Z（不注册全局热键；文本框编辑时优先文本撤销）
+            // 仅在面板焦点内响应 Ctrl+Z（不注册全局热键；嵌套编辑控件如 DataGridView 编辑框优先文本撤销；跨日失效）
             if (keyData == (Keys.Control | Keys.Z)
-                && !(ActiveControl is TextBoxBase)
+                && !IsTextInputFocused(this)
                 && _stateMachine != null && _stateMachine.State == PanelState.Idle
                 && !string.IsNullOrEmpty(_lastSavedDevice)
+                && _lastSavedDate.Date == _clock.Now.Date
                 && ScreenshotAvailable)
             {
                 BeginRecaptureForDevice(_lastSavedDevice);
                 return true;
             }
-            if (keyData == Keys.Escape && _reviewStrip != null && _reviewStrip.Visible)
+            if (keyData == Keys.Escape)
             {
-                _reviewStrip.Dismiss();
-                return true;
+                if (_reviewStrip != null && _reviewStrip.Visible)
+                {
+                    _reviewStrip.Dismiss();
+                    return true;
+                }
+                if (_stateMachine != null && _stateMachine.State == PanelState.Waiting)
+                {
+                    CancelWaitingIfActive();
+                    ShowFeedback("已取消选窗", false);
+                    return true;
+                }
+            }
+            if (!IsTextInputFocused(this) && _stateMachine != null && _stateMachine.State == PanelState.Idle && ShouldShowFocusTaskCard())
+            {
+                if (keyData == Keys.Up)
+                {
+                    MoveFocusTask(-1);
+                    return true;
+                }
+                if (keyData == Keys.Down)
+                {
+                    MoveFocusTask(1);
+                    return true;
+                }
+                if ((keyData == Keys.Enter || keyData == Keys.Space) && !(ActiveControl is Button))
+                {
+                    string dev = ResolveFocusedDeviceName();
+                    if (!string.IsNullOrEmpty(dev) && ScreenshotAvailable)
+                    {
+                        OnDeviceRowActivated(dev);
+                        return true;
+                    }
+                }
             }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        private void ShowReviewStripAsync(string deviceName, string fullPath, bool isStaged)
+        private void ShowReviewStripAsync(string deviceName, string fullPath, string captureId, int revision, bool isStaged)
         {
             if (_reviewStrip == null || IsDisposed || _formClosing || !Visible)
                 return;
             _reviewStrip.UpdateMetrics(CurrentMetrics);
             _reviewStrip.PrivacyMode = _privacyMode;
-            _reviewStrip.ShowCapture(deviceName, fullPath, isStaged, null);
+            int generation = _reviewStrip.ShowCapture(deviceName, fullPath, captureId, revision, isStaged, null);
             LayoutSections();
+
+            // 8px 滑入动效（140ms，减少动效模式直达终态）
+            int bottomHeight = _bottomPanel != null ? _bottomPanel.Height : M(PanelLayout.SchemeBFooterHeight);
+            int stripHeight = _reviewStrip.Height;
+            int targetTop = ClientSize.Height - bottomHeight - stripHeight;
+            _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_config != null && _config.ReduceMotion);
+            _animations.Animate(
+                "review-strip-in",
+                targetTop + M(8),
+                targetTop,
+                AnimationScheduler.StripInMs,
+                delegate(double y)
+                {
+                    if (_reviewStrip != null && !_reviewStrip.IsDisposed && _reviewStrip.Visible)
+                        _reviewStrip.Top = (int)Math.Round(y);
+                });
 
             if (_privacyMode || string.IsNullOrWhiteSpace(fullPath))
                 return;
             string capturedPath = fullPath;
-            string cacheKey = capturedPath + "|" + DateTime.UtcNow.Ticks;
+            string cacheKey = !string.IsNullOrEmpty(captureId)
+                ? ThumbnailCache.BuildCacheKey(captureId, revision)
+                : capturedPath;
             _thumbCache.RequestAsync(capturedPath, cacheKey, M(64), M(64), delegate(string key, Bitmap thumb)
             {
                 if (IsDisposed || _formClosing || _reviewStrip == null || _reviewStrip.IsDisposed)
@@ -3937,8 +4872,7 @@ namespace InspectionWidget
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        if (!IsDisposed && _reviewStrip != null && _reviewStrip.Visible
-                            && string.Equals(_lastSavedPath, capturedPath, StringComparison.OrdinalIgnoreCase))
+                        if (!IsDisposed && _reviewStrip != null && _reviewStrip.MatchesToken(captureId, revision, generation))
                         {
                             _reviewStrip.SetThumbnail(thumb);
                         }
@@ -3961,12 +4895,39 @@ namespace InspectionWidget
                 return;
             if (_reviewStrip != null && _reviewStrip.Visible)
                 _reviewStrip.Dismiss();
-            _recaptureModeActive = true;
+
+            CaptureRecord active = _coordinator != null ? _coordinator.FindLatestActiveForDevice(device) : null;
+            if (active != null && active.Ownership == CaptureOwnershipKind.Owned)
+            {
+                _recaptureModeActive = true;
+                _recaptureTarget = active;
+            }
+            else if (active != null && active.Ownership != CaptureOwnershipKind.Owned)
+            {
+                _recaptureModeActive = false;
+                _recaptureTarget = null;
+                ShowFeedback("旧图或外来图不可原位覆盖，已切换为「另存新图」模式", false);
+            }
+            else
+            {
+                _recaptureModeActive = false;
+                _recaptureTarget = null;
+            }
+
             OnDeviceRowActivated(device);
             if (_stateMachine != null && _stateMachine.State == PanelState.Waiting)
-                ShowFeedback("重截「" + device + "」，原图保留至新图保存成功", false);
+            {
+                ShowFeedback(
+                    _recaptureModeActive
+                        ? "原位重截「" + device + "」，原图保留至新图保存成功"
+                        : "请点目标窗口截取「" + device + "」",
+                    false);
+            }
             else
+            {
                 _recaptureModeActive = false;
+                _recaptureTarget = null;
+            }
         }
 
         private void OpenSavedImageFile(string filePath)
@@ -4160,13 +5121,21 @@ namespace InspectionWidget
                     _waitingPlanToken = captureToken;
                     _currentRequest = new CaptureRequest
                     {
+                        DeviceId = _session != null ? _session.Plan.GetOrCreateDeviceId(_stateMachine.CurrentDevice) : string.Empty,
                         Device = _stateMachine.CurrentDevice,
                         RootPath = _config.RootPath,
                         Date = captureDate,
                         RequestId = _stateMachine.CurrentRequestId,
                         FolderPattern = _config.FolderNamePattern,
-                        PlanToken = captureToken
+                        PlanToken = captureToken,
+                        OperationType = (_recaptureModeActive && _recaptureTarget != null)
+                            ? CaptureTxOperationType.Recapture
+                            : CaptureTxOperationType.NewCapture,
+                        TargetCaptureId = (_recaptureModeActive && _recaptureTarget != null) ? _recaptureTarget.CaptureId : null,
+                        ExpectedRevision = (_recaptureModeActive && _recaptureTarget != null) ? _recaptureTarget.Revision : 0
                     };
+                    if (_reviewStrip != null && _reviewStrip.Visible)
+                        _reviewStrip.Dismiss();
                     OnTargetResolved(result, _stateMachine.CurrentRequestId);
                     break;
                 default: // Gone
@@ -4224,6 +5193,8 @@ namespace InspectionWidget
             if (!cancelled)
                 return;
             _waitingPlanToken = default(InspectionPlanToken);
+            _recaptureModeActive = false;
+            _recaptureTarget = null;
             OnStateChanged();
             SyncRolloverUiIfIdle();
             ShowFeedback("已取消选窗", false);
@@ -4254,6 +5225,8 @@ namespace InspectionWidget
             if (!cancelled)
                 return;
             _waitingPlanToken = default(InspectionPlanToken);
+            _recaptureModeActive = false;
+            _recaptureTarget = null;
             OnStateChanged(); // 钩子已自停，Stop 幂等
             SyncRolloverUiIfIdle();
             ShowFeedback("等待超时，已取消", true);
@@ -4427,17 +5400,105 @@ namespace InspectionWidget
         /// 保存走工作线程（磁盘 IO 不压 UI 线程），结果 BeginInvoke 回 UI 线程。
         /// completesCapture=true 表示这是截图链路的保存：结果回来才结束 Capturing。
         /// </summary>
+        private string AllocateRelativePngPath(string rootPath, string folderPattern, DateTime date, string deviceName)
+        {
+            string pattern = FolderNamePattern.Validate(folderPattern) == null ? folderPattern : FolderNamePattern.Default;
+            string dateFolder = FolderNamePattern.Format(pattern, date);
+            string dir = Path.Combine(rootPath, dateFolder);
+            for (int n = 0; n <= 10000; n++)
+            {
+                string fileName = n == 0 ? (deviceName + ".png") : (deviceName + "-" + n + ".png");
+                string full = Path.Combine(dir, fileName);
+                if (!File.Exists(full))
+                    return dateFolder.Replace('\\', '/') + "/" + fileName;
+            }
+            return dateFolder.Replace('\\', '/') + "/" + deviceName + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".png";
+        }
+
         private void BeginSave(Bitmap image, CaptureRequest request, bool completesCapture)
         {
             _saveInFlight = true;
-            // 捕获发起时刻的待保存图代次，随保存结果带回 OnSaveCompleted 做存活校验
             int saveGeneration = _pendingGeneration;
+            CaptureRecord targetRec = request.OperationType == CaptureTxOperationType.Recapture ? _recaptureTarget : null;
             var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
             {
                 StorageSaveResult result;
+                CaptureRecord committedRec = null;
                 try
                 {
-                    result = _saver.Save(image, request.RootPath, request.Device, request.Date, request.FolderPattern);
+                    if (_coordinator != null && !string.IsNullOrEmpty(request.RootPath))
+                    {
+                        byte[] pngBytes;
+                        using (var ms = new MemoryStream())
+                        {
+                            image.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                            pngBytes = ms.ToArray();
+                        }
+
+                        if (request.OperationType == CaptureTxOperationType.Recapture
+                            && targetRec != null
+                            && string.Equals(targetRec.CaptureId, request.TargetCaptureId, StringComparison.Ordinal))
+                        {
+                            CorrectionResult recapRes = _coordinator.RecaptureInPlace(
+                                targetRec,
+                                request.Date,
+                                request.RootPath,
+                                pngBytes,
+                                delegate(CaptureRecord updated)
+                                {
+                                    if (_session == null) return true;
+                                    string pErr;
+                                    _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), updated.Revision, updated.OperationId);
+                                    return _session.RetrySaveProgress(out pErr);
+                                });
+                            if (recapRes.Success)
+                            {
+                                committedRec = recapRes.UpdatedRecord;
+                                result = new StorageSaveResult { Saved = true, FullPath = recapRes.AffectedPath, UsedFallback = false };
+                            }
+                            else
+                            {
+                                result = new StorageSaveResult { Saved = false, Error = "尚未保存：" + recapRes.Error };
+                            }
+                        }
+                        else
+                        {
+                            string relPath = AllocateRelativePngPath(request.RootPath, request.FolderPattern, request.Date, request.Device);
+                            CaptureCommitResult commitRes = _coordinator.CommitNewCapture(
+                                request.DeviceId,
+                                request.Device,
+                                request.Date,
+                                request.RootPath,
+                                relPath,
+                                pngBytes,
+                                false,
+                                delegate(CaptureRecord newRec)
+                                {
+                                    if (_session == null) return true;
+                                    string fullCommitted = Path.Combine(request.RootPath, newRec.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                                    if (_session.PlanModeEnabled)
+                                        _session.Plan.MarkVisited(request.Device, request.PlanToken);
+                                    _session.Plan.RecordSavedPath(fullCommitted, request.PlanToken);
+                                    _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), newRec.Revision, newRec.OperationId);
+                                    string pErr;
+                                    return _session.RetrySaveProgress(out pErr);
+                                });
+                            if (commitRes.Success)
+                            {
+                                committedRec = _coordinator.LastCorrectable;
+                                result = new StorageSaveResult { Saved = true, FullPath = commitRes.FullPath, UsedFallback = false };
+                            }
+                            else
+                            {
+                                // 主目录事务失败时回退传统暂存保存链
+                                result = _saver.Save(image, request.RootPath, request.Device, request.Date, request.FolderPattern);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        result = _saver.Save(image, request.RootPath, request.Device, request.Date, request.FolderPattern);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -4451,11 +5512,10 @@ namespace InspectionWidget
                 }
                 try
                 {
-                    BeginInvoke(new Action(delegate { OnSaveCompleted(result, image, request, completesCapture, saveGeneration); }));
+                    BeginInvoke(new Action(delegate { OnSaveCompleted(result, image, request, completesCapture, saveGeneration, committedRec); }));
                 }
                 catch (Exception)
                 {
-                    // 窗体正在关闭：迟到结果直接释放丢弃
                     image.Dispose();
                 }
             }));
@@ -4464,15 +5524,7 @@ namespace InspectionWidget
             worker.Start();
         }
 
-        /// <summary>
-        /// 保存结果回 UI 线程处理。成功：释放图；暂存成功按简报 D 口径——反馈行以
-        /// 错误色显示「文件名（已暂存）：完整路径」5 秒（比普通 2 秒长以引注意），
-        /// 同时完整路径记入根目录行 tooltip，提示消失后仍可查。
-        /// 失败口径（简报 D 简化版）：保留 Bitmap 在 _pendingImage、状态回 Idle，
-        /// 反馈行常驻「尚未保存，点击此处重试」，点击反馈行以同一 CaptureRequest
-        /// （含原日期）重试；新一次截图开始时未处理的旧图先被 Dispose。
-        /// </summary>
-        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration)
+        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec = null)
         {
             if (_formClosing || IsDisposed)
             {
@@ -4481,7 +5533,6 @@ namespace InspectionWidget
                 _saveInFlight = false;
                 return;
             }
-            // 先完成成功/失败与待重试登记，再切换 Idle/处理完成弹窗，避免弹窗时失败状态尚未就绪。
             if (result != null && result.Saved)
             {
                 if (object.ReferenceEquals(_pendingImage, image))
@@ -4494,7 +5545,7 @@ namespace InspectionWidget
                 _rootToolTip.SetToolTip(_rootLabel, result.FullPath);
 
                 string progressErr = null;
-                if (_session != null)
+                if (_session != null && committedRec == null)
                 {
                     InspectionPlanToken token = request != null ? request.PlanToken : default(InspectionPlanToken);
                     string savedDevice = request != null ? request.Device : null;
@@ -4507,11 +5558,13 @@ namespace InspectionWidget
                 }
 
                 _saveInFlight = false;
-                bool wasRecapture = _recaptureModeActive;
+                bool wasRecapture = request != null && request.OperationType == CaptureTxOperationType.Recapture;
                 _recaptureModeActive = false;
+                _recaptureTarget = null;
                 if (completesCapture && _stateMachine.CompleteCapture())
-                    OnStateChanged(); // 回 Idle → 集中点停钩（幂等）
+                    OnStateChanged();
 
+                AutoAdvanceFocusToNextUnvisited();
                 SyncRolloverUiIfIdle();
                 RebuildPlanCard();
                 RebuildDeviceButtons();
@@ -4523,7 +5576,10 @@ namespace InspectionWidget
                 {
                     _lastSavedDevice = request.Device;
                     _lastSavedPath = result.FullPath;
-                    ShowReviewStripAsync(request.Device, result.FullPath, result.UsedFallback);
+                    _lastSavedDate = request.Date.Date;
+                    _lastSavedCaptureId = committedRec != null ? committedRec.CaptureId : null;
+                    _lastSavedRevision = committedRec != null ? committedRec.Revision : 0;
+                    ShowReviewStripAsync(request.Device, result.FullPath, _lastSavedCaptureId, _lastSavedRevision, result.UsedFallback);
                 }
                 string unresolvedProgressErr = !string.IsNullOrEmpty(progressErr)
                     ? progressErr
@@ -4542,13 +5598,14 @@ namespace InspectionWidget
                 }
                 else
                 {
-                    ShowSuccessFeedback((wasRecapture ? "已重截：" : "已保存：") + fileName);
+                    ShowSuccessFeedback((wasRecapture ? "已原位重截：" : "已保存：") + fileName);
                 }
                 TryMaybeShowCompletionPrompt();
                 return;
             }
 
-            // 失败：先校验代次与图有效性并完成 _pendingImage 登记，再结束 _saveInFlight 与切换 Idle。
+            _recaptureModeActive = false;
+            _recaptureTarget = null;
             string failFeedback;
             if (saveGeneration != _pendingGeneration || !IsImageUsable(image))
             {
@@ -4763,7 +5820,7 @@ namespace InspectionWidget
                 {
                     string chosen = dialog.SelectedPath;
                     _config.RootPath = chosen;
-                    SaveResult saved = SaveBestEffortResult();
+                    ConfigSaveResult saved = SaveBestEffortResult();
                     if (saved != null && saved.Saved)
                     {
                         UpdateRootLabel();
@@ -4898,17 +5955,17 @@ namespace InspectionWidget
             if (WindowState != FormWindowState.Normal)
                 WindowState = FormWindowState.Normal;
             Activate();
+            if (_reviewStrip != null && !_reviewStrip.IsDisposed)
+                _reviewStrip.SetHostPaused(false);
             SyncRolloverUiIfIdle();
             TryMaybeShowCompletionPrompt();
         }
 
-        /// <summary>
-        /// 最小化按钮（v1.0.2）：隐藏面板到托盘，程序继续运行；
-        /// 首次隐藏给一次气泡提示，标记落盘后不再提示。
-        /// </summary>
         private void OnMinimizeClicked(object sender, EventArgs e)
         {
             CancelWaitingIfActive();
+            if (_reviewStrip != null && !_reviewStrip.IsDisposed)
+                _reviewStrip.SetHostPaused(true);
             Hide();
             if (_config != null && !_config.TrayHintShown)
             {
@@ -5027,17 +6084,17 @@ namespace InspectionWidget
             SaveBestEffortResult();
         }
 
-        private SaveResult SaveBestEffortResult()
+        private ConfigSaveResult SaveBestEffortResult()
         {
             if (_configWriteProtected || _store.WriteProtection.IsProtected)
-                return new SaveResult
+                return new ConfigSaveResult
                 {
                     Saved = false,
                     Error = "配置处于读取失败保护状态，保存已暂停。"
                 };
             try
             {
-                SaveResult result = _store.Save(_config, new ConfigSaveOptions
+                ConfigSaveResult result = _store.Save(_config, new ConfigSaveOptions
                 {
                     ExpectedRevision = _configRevision
                 });

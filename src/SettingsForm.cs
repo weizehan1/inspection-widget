@@ -10,6 +10,7 @@ using InspectionWidget.Credentials;
 using InspectionWidget.Native;
 using InspectionWidget.Presentation.Layout;
 using InspectionWidget.Presentation.Settings;
+using InspectionWidget.Presentation.Visual;
 
 namespace InspectionWidget
 {
@@ -40,6 +41,16 @@ namespace InspectionWidget
         private bool _layingOutCredentialRows;
         private bool _layingOutLinkRows;
         private int _currentGroup;
+        private int _applyGeneration;
+        private bool _isApplying;
+        private readonly AnimationScheduler _animations = new AnimationScheduler();
+
+        public bool IsApplying
+        {
+            get { return _isApplying; }
+        }
+
+        public event EventHandler ApplyCompleted;
 
         public AppConfig ResultConfig { get; private set; }
         public IReadOnlyList<DeviceRenameRecord> LastAppliedDeviceRenames { get; private set; }
@@ -57,6 +68,13 @@ namespace InspectionWidget
         private Button _saveButton;
 
         private DeviceEditorControl _deviceEditor;
+        private Panel _bindingCard;
+        private Label _bindingDeviceLabel;
+        private ComboBox _bindingLinkCombo;
+        private ComboBox _bindingCredCombo;
+        private Button _bindingClearButton;
+        private Label _bindingWarningLabel;
+        private bool _updatingBindingUi;
         private Panel _credentialRowsPanel;
         private TableLayoutPanel _credentialHeader;
         private readonly List<CredentialRow> _credentialRows = new List<CredentialRow>();
@@ -338,8 +356,24 @@ namespace InspectionWidget
                     _ownedAppIcon.Dispose();
                     _ownedAppIcon = null;
                 }
+                _animations.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            if (e.DeviceDpiOld > 0 && e.DeviceDpiNew > 0 && e.DeviceDpiOld != e.DeviceDpiNew)
+            {
+                double factor = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+                UiTheme.ScaleLayout(this, factor);
+                if (_storagePage != null)
+                    _storagePage.UpdateMetrics(WindowMetrics.FromDpi(e.DeviceDpiNew, _draft.UiScalePercent));
+                for (int i = 0; i < _groupPanels.Length; i++)
+                    InvalidatePageLayout(_groupPanels[i]);
+                UpdatePageLayout(_groupPanels[_currentGroup], true);
+            }
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -524,11 +558,11 @@ namespace InspectionWidget
             _applyButton = UiTheme.SecondaryButton("应用");
             _applyButton.Width = 84;
             _applyButton.AccessibleName = "应用设置";
-            _applyButton.Click += delegate { ApplyInternal(false); };
+            _applyButton.Click += delegate { BeginApplyAsync(false); };
             _saveButton = UiTheme.PrimaryButton("保存并关闭");
             _saveButton.Width = 112;
             _saveButton.AccessibleName = "保存设置并关闭";
-            _saveButton.Click += delegate { ApplyInternal(true); };
+            _saveButton.Click += delegate { BeginApplyAsync(true); };
             var cancelButton = UiTheme.SecondaryButton("取消");
             cancelButton.Width = 84;
             cancelButton.Margin = new Padding(0);
@@ -696,27 +730,314 @@ namespace InspectionWidget
                 control.MaximumSize = new Size(maxWidth, 0);
         }
 
+        private sealed class BindingChoiceItem
+        {
+            public string Id;
+            public string DisplayText;
+            public override string ToString() { return DisplayText; }
+        }
+
         private Panel BuildDevicesPage()
         {
             Panel page = NewPage("设备", null);
             _deviceEditor = new DeviceEditorControl(_draft)
             {
-                Height = 365,
+                Height = 260,
                 Dock = DockStyle.Top
             };
-            _deviceEditor.DraftChanged += delegate { MarkDirty(); ClearFeedback(); };
+            _deviceEditor.DraftChanged += delegate
+            {
+                MarkDirty();
+                ClearFeedback();
+                RefreshBindingSelector();
+            };
             _deviceEditor.ValidationFailed += delegate(string error)
             {
                 ShowError(GroupDevices, error, _deviceEditor.Grid);
             };
+            _deviceEditor.Grid.SelectionChanged += delegate { RefreshBindingSelector(); };
+
+            // 设备-网址-凭据关联配置卡（P0-03）
+            var bindingTable = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 3,
+                BackColor = UiTheme.CardBackColor,
+                Margin = new Padding(0)
+            };
+            bindingTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            bindingTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            bindingTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            _bindingDeviceLabel = new Label
+            {
+                Text = "当前设备：未选中",
+                Font = UiTheme.SmallBoldFont,
+                ForeColor = UiTheme.PrimaryTextColor,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            bindingTable.Controls.Add(_bindingDeviceLabel, 0, 0);
+            bindingTable.SetColumnSpan(_bindingDeviceLabel, 3);
+
+            var linkLbl = new Label
+            {
+                Text = "关联快捷网址",
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.SecondaryTextColor,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 8, 2)
+            };
+            var credLbl = new Label
+            {
+                Text = "关联凭据",
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.SecondaryTextColor,
+                AutoSize = true,
+                Margin = new Padding(8, 0, 8, 2)
+            };
+            bindingTable.Controls.Add(linkLbl, 0, 1);
+            bindingTable.Controls.Add(credLbl, 1, 1);
+
+            _bindingLinkCombo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = UiTheme.BodyFont,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 8, 4),
+                AccessibleName = "当前设备关联快捷网址"
+            };
+            _bindingCredCombo = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = UiTheme.BodyFont,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(8, 0, 8, 4),
+                AccessibleName = "当前设备关联凭据"
+            };
+            _bindingClearButton = UiTheme.SecondaryButton("解绑");
+            _bindingClearButton.Width = 68;
+            _bindingClearButton.Height = 32;
+            _bindingClearButton.Margin = new Padding(8, 0, 0, 4);
+            _bindingClearButton.AccessibleName = "解除当前设备关联";
+            _bindingClearButton.Click += delegate
+            {
+                string dev = GetSelectedDeviceName();
+                if (string.IsNullOrWhiteSpace(dev)) return;
+                _draft.SetBinding(dev, null, null);
+                MarkDirty();
+                RefreshBindingSelector();
+            };
+            _bindingLinkCombo.SelectedIndexChanged += delegate { OnBindingSelectionChanged(); };
+            _bindingCredCombo.SelectedIndexChanged += delegate { OnBindingSelectionChanged(); };
+
+            bindingTable.Controls.Add(_bindingLinkCombo, 0, 2);
+            bindingTable.Controls.Add(_bindingCredCombo, 1, 2);
+            bindingTable.Controls.Add(_bindingClearButton, 2, 2);
+
+            _bindingWarningLabel = new Label
+            {
+                Text = string.Empty,
+                Font = UiTheme.SmallFont,
+                ForeColor = UiTheme.ErrorColor,
+                AutoSize = true,
+                Visible = false,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            bindingTable.Controls.Add(_bindingWarningLabel, 0, 3);
+            bindingTable.SetColumnSpan(_bindingWarningLabel, 3);
+
+            _bindingCard = UiTheme.CreateSectionCard("设备关联配置（连续巡检焦点区使用）", bindingTable);
+            _bindingCard.Margin = new Padding(0, 10, 0, 0);
+
             PageLayout(page).Controls.Add(_deviceEditor);
+            PageLayout(page).Controls.Add(_bindingCard);
             _pageMetas[page].UpdateContent = delegate(int contentWidth, int remainingHeight)
             {
-                int targetHeight = Math.Max(L(300), remainingHeight - L(4));
+                int bindH = _bindingCard != null ? _bindingCard.Height + L(12) : L(140);
+                int targetHeight = Math.Max(L(200), remainingHeight - bindH);
                 if (_deviceEditor.Height != targetHeight)
                     _deviceEditor.Height = targetHeight;
             };
+            RefreshBindingSelector();
             return page;
+        }
+
+        private string GetSelectedDeviceName()
+        {
+            if (_deviceEditor == null || _deviceEditor.Grid == null || _deviceEditor.Grid.CurrentRow == null)
+                return null;
+            int idx = _deviceEditor.Grid.CurrentRow.Index;
+            if (idx < 0 || idx >= _draft.Devices.Count)
+                return null;
+            string name = _draft.Devices[idx] != null ? _draft.Devices[idx].Name : null;
+            return string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+        }
+
+        private void OnBindingSelectionChanged()
+        {
+            if (_updatingBindingUi || _loading) return;
+            string dev = GetSelectedDeviceName();
+            if (string.IsNullOrWhiteSpace(dev)) return;
+            var linkItem = _bindingLinkCombo.SelectedItem as BindingChoiceItem;
+            var credItem = _bindingCredCombo.SelectedItem as BindingChoiceItem;
+            _draft.SetBinding(dev, linkItem != null ? linkItem.Id : null, credItem != null ? credItem.Id : null);
+            MarkDirty();
+            RefreshBindingWarnings(dev);
+        }
+
+        private void RefreshBindingSelector()
+        {
+            if (_bindingLinkCombo == null || _bindingCredCombo == null || _bindingDeviceLabel == null)
+                return;
+            _updatingBindingUi = true;
+            try
+            {
+                for (int i = 0; i < _draft.QuickLinks.Count; i++)
+                {
+                    if (_draft.QuickLinks[i] != null && string.IsNullOrWhiteSpace(_draft.QuickLinks[i].Id))
+                        _draft.QuickLinks[i].Id = "lnk-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+                }
+                for (int i = 0; i < _draft.Credentials.Count; i++)
+                {
+                    if (_draft.Credentials[i] != null && string.IsNullOrWhiteSpace(_draft.Credentials[i].Id))
+                        _draft.Credentials[i].Id = "crd-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+                }
+
+                string dev = GetSelectedDeviceName();
+                bool hasDev = !string.IsNullOrWhiteSpace(dev);
+                _bindingDeviceLabel.Text = hasDev ? "当前设备：" + dev : "当前设备：请在上方列表选中一台设备";
+                _bindingLinkCombo.Enabled = hasDev;
+                _bindingCredCombo.Enabled = hasDev;
+                _bindingClearButton.Enabled = hasDev;
+
+                _bindingLinkCombo.Items.Clear();
+                _bindingLinkCombo.Items.Add(new BindingChoiceItem { Id = null, DisplayText = "（无关联网址）" });
+                for (int i = 0; i < _draft.QuickLinks.Count; i++)
+                {
+                    QuickLinkEntry link = _draft.QuickLinks[i];
+                    if (link == null) continue;
+                    string text = string.IsNullOrWhiteSpace(link.Title) ? "(未命名链接)" : link.Title.Trim();
+                    if (!link.Enabled) text += " [已禁用]";
+                    _bindingLinkCombo.Items.Add(new BindingChoiceItem { Id = link.Id, DisplayText = text });
+                }
+
+                _bindingCredCombo.Items.Clear();
+                _bindingCredCombo.Items.Add(new BindingChoiceItem { Id = null, DisplayText = "（无关联凭据）" });
+                for (int i = 0; i < _draft.Credentials.Count; i++)
+                {
+                    CredentialDraft cred = _draft.Credentials[i];
+                    if (cred == null) continue;
+                    string text = string.IsNullOrWhiteSpace(cred.Title) ? "(未命名凭据)" : cred.Title.Trim();
+                    if (cred.Cleared || cred.OriginalNeedsReset) text += " [需重设]";
+                    _bindingCredCombo.Items.Add(new BindingChoiceItem { Id = cred.Id, DisplayText = text });
+                }
+
+                _bindingLinkCombo.SelectedIndex = 0;
+                _bindingCredCombo.SelectedIndex = 0;
+                if (hasDev)
+                {
+                    DeviceBindingEntry binding = null;
+                    for (int i = 0; i < _draft.DeviceBindings.Count; i++)
+                    {
+                        DeviceBindingEntry b = _draft.DeviceBindings[i];
+                        if (b != null && string.Equals(b.DeviceName, dev, StringComparison.OrdinalIgnoreCase))
+                        {
+                            binding = b;
+                            break;
+                        }
+                    }
+                    if (binding != null)
+                    {
+                        if (!string.IsNullOrEmpty(binding.LinkedQuickLinkId))
+                        {
+                            for (int i = 1; i < _bindingLinkCombo.Items.Count; i++)
+                            {
+                                var it = (BindingChoiceItem)_bindingLinkCombo.Items[i];
+                                if (string.Equals(it.Id, binding.LinkedQuickLinkId, StringComparison.Ordinal))
+                                {
+                                    _bindingLinkCombo.SelectedIndex = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(binding.LinkedCredentialId))
+                        {
+                            for (int i = 1; i < _bindingCredCombo.Items.Count; i++)
+                            {
+                                var it = (BindingChoiceItem)_bindingCredCombo.Items[i];
+                                if (string.Equals(it.Id, binding.LinkedCredentialId, StringComparison.Ordinal))
+                                {
+                                    _bindingCredCombo.SelectedIndex = i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                RefreshBindingWarnings(dev);
+            }
+            finally
+            {
+                _updatingBindingUi = false;
+            }
+        }
+
+        private void RefreshBindingWarnings(string dev)
+        {
+            if (_bindingWarningLabel == null) return;
+            var warnings = new List<string>();
+            if (!string.IsNullOrWhiteSpace(dev))
+            {
+                for (int i = 0; i < _draft.DeviceBindings.Count; i++)
+                {
+                    DeviceBindingEntry b = _draft.DeviceBindings[i];
+                    if (b == null || !string.Equals(b.DeviceName, dev, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!string.IsNullOrEmpty(b.LinkedQuickLinkId))
+                    {
+                        bool found = false;
+                        for (int j = 0; j < _draft.QuickLinks.Count; j++)
+                        {
+                            if (_draft.QuickLinks[j] != null && string.Equals(_draft.QuickLinks[j].Id, b.LinkedQuickLinkId, StringComparison.Ordinal))
+                            {
+                                found = true;
+                                if (!_draft.QuickLinks[j].Enabled)
+                                    warnings.Add("所关联快捷网址已禁用。");
+                                break;
+                            }
+                        }
+                        if (!found) warnings.Add("失效绑定：关联的快捷网址已被删除，请重新选择或解绑。");
+                    }
+                    if (!string.IsNullOrEmpty(b.LinkedCredentialId))
+                    {
+                        bool found = false;
+                        for (int j = 0; j < _draft.Credentials.Count; j++)
+                        {
+                            if (_draft.Credentials[j] != null && string.Equals(_draft.Credentials[j].Id, b.LinkedCredentialId, StringComparison.Ordinal))
+                            {
+                                found = true;
+                                if (_draft.Credentials[j].Cleared || _draft.Credentials[j].OriginalNeedsReset)
+                                    warnings.Add("所关联凭据需重设密文。");
+                                break;
+                            }
+                        }
+                        if (!found) warnings.Add("失效绑定：关联的凭据已被删除，请重新选择或解绑。");
+                    }
+                }
+            }
+            if (warnings.Count > 0)
+            {
+                _bindingWarningLabel.Text = string.Join(" ", warnings.ToArray());
+                _bindingWarningLabel.Visible = true;
+            }
+            else
+            {
+                _bindingWarningLabel.Text = string.Empty;
+                _bindingWarningLabel.Visible = false;
+            }
         }
 
         private Panel BuildCredentialsPage()
@@ -965,6 +1286,19 @@ namespace InspectionWidget
             {
                 if (_loading) return;
                 _draft.AutoClearClipboard = value;
+                MarkDirty();
+            };
+            page.PrivacyModeChanged += delegate(bool value)
+            {
+                if (_loading) return;
+                _draft.PrivacyMode = value;
+                MarkDirty();
+            };
+            page.ReduceMotionChanged += delegate(bool value)
+            {
+                if (_loading) return;
+                _draft.ReduceMotion = value;
+                _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(value);
                 MarkDirty();
             };
             page.UiScaleIndexChanged += delegate(int index)
@@ -1260,8 +1594,22 @@ namespace InspectionWidget
             _navButtons[index].ForeColor = UiTheme.AccentColor;
             _navButtons[index].BackColor = UiTheme.SelectedNavBackColor;
 
-            _navAccent.Location = new Point(0, _navButtons[index].Top);
+            int targetTop = _navButtons[index].Top;
+            int startTop = _navAccent.Top;
+            _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_draft != null && _draft.ReduceMotion);
+            _animations.Animate(
+                "nav-accent",
+                startTop,
+                targetTop,
+                AnimationScheduler.NavSlideMs,
+                delegate(double y)
+                {
+                    if (_navAccent != null && !_navAccent.IsDisposed)
+                        _navAccent.Location = new Point(0, (int)Math.Round(y));
+                });
             _navAccent.BringToFront();
+            if (index == GroupDevices)
+                RefreshBindingSelector();
             if (index == GroupTransfer)
                 RefreshAboutLabels();
             if (index == GroupStorage && _storagePage != null)
@@ -1297,6 +1645,7 @@ namespace InspectionWidget
                     _deviceEditor.Refresh();
                 RebuildCredentialRows();
                 RebuildLinkRows();
+                RefreshBindingSelector();
                 SyncStorageControls();
                 RefreshAboutLabels();
                 RefreshRootStatus();
@@ -1879,7 +2228,11 @@ namespace InspectionWidget
                     _addLinkButton);
                 return;
             }
-            var entry = new QuickLinkEntry { Enabled = true };
+            var entry = new QuickLinkEntry
+            {
+                Id = "lnk-" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                Enabled = true
+            };
             _draft.QuickLinks.Add(entry);
             LinkRow row = CreateLinkRow(entry);
             _linkRows.Add(row);
@@ -1971,7 +2324,11 @@ namespace InspectionWidget
                     _addCredentialButton);
                 return;
             }
-            var draft = new CredentialDraft { IsNew = true };
+            var draft = new CredentialDraft
+            {
+                Id = "crd-" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                IsNew = true
+            };
             _draft.Credentials.Add(draft);
             CredentialRow row = CreateCredentialRow(draft);
             _credentialRows.Add(row);
@@ -2084,6 +2441,9 @@ namespace InspectionWidget
                 CredentialRow row = _credentialRows[i];
                 inputs.Add(new CredentialRowCollector.RowInput
                 {
+                    Id = !string.IsNullOrWhiteSpace(row.Draft.Id)
+                        ? row.Draft.Id
+                        : (row.Draft.Id = "crd-" + Guid.NewGuid().ToString("N").Substring(0, 12)),
                     Title = row.NameBox.Text,
                     OriginalSecret = row.Draft.OriginalSecret,
                     Hotkey = row.HotkeyBox != null ? row.HotkeyBox.Text : row.Draft.Hotkey,
@@ -2126,6 +2486,7 @@ namespace InspectionWidget
                 _draft.DeviceNames(),
                 CollectCredentialInputs(),
                 _draft.QuickLinks,
+                _draft.DeviceBindings,
                 _draft.RootPath,
                 _draft.UsbSyncRootPath,
                 pattern,
@@ -2134,6 +2495,8 @@ namespace InspectionWidget
                 mode,
                 planMode,
                 hideVisited,
+                _draft.ReduceMotion,
+                _draft.PrivacyMode,
                 _protector);
             if (!outcome.Saved)
             {
@@ -2176,6 +2539,242 @@ namespace InspectionWidget
             return true;
         }
 
+        /// <summary>
+        /// 异步应用设置（P1-03）：UI 线程通过 SettingsPresenter.FreezeSnapshot 冻结纯数据快照，
+        /// 在后台线程执行校验、配置锁、备份与原子写盘；回 UI 线程核对代次、关闭态与修订后刷新。
+        /// </summary>
+        public void BeginApplyAsync(bool closeAfterSave)
+        {
+            if (_isApplying) return;
+            ClearFeedback();
+            if (_stale)
+            {
+                ShowError(GroupTransfer,
+                    "配置已被其他程序修改。请关闭设置并重新打开，当前草稿不能覆盖新配置。",
+                    _applyButton);
+                return;
+            }
+
+            string deviceError;
+            if (!_deviceEditor.CommitEdit(out deviceError)
+                || !_deviceEditor.ValidateDraft(false, out deviceError))
+            {
+                ShowError(GroupDevices, deviceError, _deviceEditor.Grid);
+                return;
+            }
+
+            if (_storagePage != null)
+                _storagePage.FlushPreview();
+
+            SyncDraftFromControlsForSnapshot();
+            SettingsSaveSnapshot snapshot = SettingsPresenter.FreezeSnapshot(_draft, CollectCredentialInputs());
+            int generation = ++_applyGeneration;
+            _isApplying = true;
+            _applyButton.Enabled = false;
+            _saveButton.Enabled = false;
+            ShowFeedbackInternal("正在保存设置…", UiTheme.SecondaryTextColor);
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                SettingsSaveCoordinator.Outcome buildOutcome = SettingsSaveCoordinator.Build(
+                    snapshot.DraftConfig,
+                    snapshot.DeviceNames,
+                    snapshot.CredentialInputs,
+                    snapshot.QuickLinks,
+                    snapshot.DeviceBindings,
+                    snapshot.RootPath,
+                    snapshot.UsbSyncRootPath,
+                    snapshot.FolderPattern,
+                    snapshot.AutoClearClipboard,
+                    snapshot.UiScalePercent,
+                    snapshot.CaptureMode,
+                    snapshot.PlanModeEnabled,
+                    snapshot.HideVisitedDevices,
+                    snapshot.ReduceMotion,
+                    snapshot.PrivacyMode,
+                    _protector);
+
+                SettingsApplyCoordinator.Outcome applied = null;
+                if (buildOutcome.Saved)
+                {
+                    applied = SettingsApplyCoordinator.Execute(
+                        buildOutcome.Result,
+                        _store,
+                        snapshot.SavedRevision,
+                        snapshot.ImportPending);
+                }
+
+                if (IsDisposed || _closingAfterSave || !IsHandleCreated)
+                    return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        CompleteAsyncApply(generation, closeAfterSave, snapshot, buildOutcome, applied);
+                    }));
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void CompleteAsyncApply(
+            int generation,
+            bool closeAfterSave,
+            SettingsSaveSnapshot snapshot,
+            SettingsSaveCoordinator.Outcome buildOutcome,
+            SettingsApplyCoordinator.Outcome applied)
+        {
+            if (IsDisposed || _closingAfterSave || generation != _applyGeneration)
+                return;
+
+            _isApplying = false;
+            _applyButton.Enabled = !_stale;
+            _saveButton.Enabled = !_stale;
+
+            if (!buildOutcome.Saved)
+            {
+                ShowBuildOutcomeError(buildOutcome);
+                if (ApplyCompleted != null) ApplyCompleted(this, EventArgs.Empty);
+                return;
+            }
+            if (applied == null || !applied.Applied)
+            {
+                if (applied != null && applied.Stale)
+                {
+                    _stale = true;
+                    _applyButton.Enabled = false;
+                    _saveButton.Enabled = false;
+                }
+                ShowError(GroupTransfer, applied != null ? applied.Error : "设置未保存。",
+                    _applyButton.Enabled ? (Control)_applyButton : null);
+                if (ApplyCompleted != null) ApplyCompleted(this, EventArgs.Empty);
+                return;
+            }
+
+            FinishSuccessfulApply(snapshot.PendingRenames, snapshot.PendingImportDeviceReplace, applied, closeAfterSave);
+            if (ApplyCompleted != null) ApplyCompleted(this, EventArgs.Empty);
+        }
+
+        private void SyncDraftFromControlsForSnapshot()
+        {
+            if (_uiScaleComboBox != null && _uiScaleComboBox.SelectedIndex >= 0)
+                _draft.UiScalePercent = UiScale.PercentForIndex(_uiScaleComboBox.SelectedIndex);
+            if (_modePrintWindowRadio != null && _modePrintWindowRadio.Checked)
+                _draft.CaptureMode = CaptureMode.PrintWindowOnly;
+            else if (_modeBitBltRadio != null && _modeBitBltRadio.Checked)
+                _draft.CaptureMode = CaptureMode.BitBltOnly;
+            else if (_modeAutoRadio != null && _modeAutoRadio.Checked)
+                _draft.CaptureMode = CaptureMode.Auto;
+            if (_planModeCheckBox != null)
+                _draft.PlanModeEnabled = _planModeCheckBox.Checked;
+            if (_hideVisitedTrueRadio != null)
+                _draft.HideVisitedDevices = _hideVisitedTrueRadio.Checked;
+            if (_folderPatternTextBox != null)
+                _draft.FolderPattern = (_folderPatternTextBox.Text ?? string.Empty).Trim();
+            if (_autoClearCheckBox != null)
+                _draft.AutoClearClipboard = _autoClearCheckBox.Checked;
+            if (_storagePage != null)
+            {
+                _draft.PrivacyMode = _storagePage.PrivacyModeCheckBox.Checked;
+                _draft.ReduceMotion = _storagePage.ReduceMotionCheckBox.Checked;
+            }
+        }
+
+        private void ShowBuildOutcomeError(SettingsSaveCoordinator.Outcome outcome)
+        {
+            if (outcome.ErrorGroup == GroupStorage)
+                EnsureStoragePageBuilt();
+            Control focus = null;
+            if (outcome.ErrorGroup == GroupDevices)
+                focus = _deviceEditor.Grid;
+            else if (outcome.ErrorGroup == GroupLinks
+                && outcome.LinkErrorIndex >= 0
+                && outcome.LinkErrorIndex < _linkRows.Count)
+            {
+                LinkRow linkRow = _linkRows[outcome.LinkErrorIndex];
+                focus = outcome.LinkErrorOnTitle ? (Control)linkRow.TitleBox : linkRow.UrlBox;
+            }
+            else if (outcome.ErrorGroup == GroupStorage)
+            {
+                if (outcome.ErrorOnUsbRoot && _usbRootPathTextBox != null)
+                    focus = _usbRootPathTextBox;
+                else if (outcome.ErrorOnRootPath && _rootPathTextBox != null)
+                    focus = _rootPathTextBox;
+                else
+                    focus = _folderPatternTextBox;
+            }
+            else if (outcome.CredentialErrorIndex >= 0
+                && outcome.CredentialErrorIndex < _credentialRows.Count)
+            {
+                CredentialRow row = _credentialRows[outcome.CredentialErrorIndex];
+                if (outcome.CredentialErrorOnTitle)
+                    focus = row.NameBox;
+                else if (outcome.CredentialErrorOnHotkey && row.HotkeyBox != null)
+                    focus = row.HotkeyBox;
+                else
+                    focus = row.SecretBox;
+            }
+            ShowError(outcome.ErrorGroup, outcome.Error, focus);
+        }
+
+        private void FinishSuccessfulApply(
+            List<DeviceRenameRecord> appliedRenames,
+            bool appliedImportReplace,
+            SettingsApplyCoordinator.Outcome applied,
+            bool closeAfterSave)
+        {
+            LastAppliedDeviceRenames = appliedRenames;
+            LastAppliedImportDeviceReplace = appliedImportReplace;
+            ResultConfig = applied.Result;
+            _savedConfig = AppConfigCloner.Clone(applied.Result);
+            _draft.AcceptSaved(applied.Result, applied.Save.Revision);
+            if (_importDetailLabel != null)
+                _importDetailLabel.Visible = false;
+            _loading = true;
+            try
+            {
+                RebuildCredentialRows();
+                RebuildLinkRows();
+                RefreshBindingSelector();
+                SyncStorageControls();
+                RefreshAboutLabels();
+            }
+            finally
+            {
+                _loading = false;
+            }
+            _dirty = false;
+            _stale = false;
+            UpdateTitle();
+            RefreshRootStatus();
+            for (int i = 0; i < _groupPanels.Length; i++)
+                InvalidatePageLayout(_groupPanels[i]);
+            UpdatePageLayout(_groupPanels[_currentGroup], true);
+            ShowSuccess("已应用");
+
+            EventHandler handler = Saved;
+            if (handler != null)
+                handler(this, EventArgs.Empty);
+
+            if (closeAfterSave)
+            {
+                _closingAfterSave = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+        }
+
+        private void ShowFeedbackInternal(string text, Color color)
+        {
+            if (_feedbackLabel == null || _feedbackLabel.IsDisposed) return;
+            _feedbackLabel.Text = text ?? string.Empty;
+            _feedbackLabel.ForeColor = color;
+            if (_feedbackToolTip != null)
+                _feedbackToolTip.SetToolTip(_feedbackLabel, _feedbackLabel.Text);
+        }
+
         private bool ApplyInternal(bool closeAfterSave)
         {
             ClearFeedback();
@@ -2210,44 +2809,7 @@ namespace InspectionWidget
                 return false;
             }
 
-            LastAppliedDeviceRenames = appliedRenames;
-            LastAppliedImportDeviceReplace = appliedImportReplace;
-            ResultConfig = applied.Result;
-            _savedConfig = AppConfigCloner.Clone(applied.Result);
-            _draft.AcceptSaved(applied.Result, applied.Save.Revision);
-            if (_importDetailLabel != null)
-                _importDetailLabel.Visible = false;
-            _loading = true;
-            try
-            {
-                RebuildCredentialRows();
-                RebuildLinkRows();
-                SyncStorageControls();
-                RefreshAboutLabels();
-            }
-            finally
-            {
-                _loading = false;
-            }
-            _dirty = false;
-            _stale = false;
-            UpdateTitle();
-            RefreshRootStatus();
-            for (int i = 0; i < _groupPanels.Length; i++)
-                InvalidatePageLayout(_groupPanels[i]);
-            UpdatePageLayout(_groupPanels[_currentGroup], true);
-            ShowSuccess("已应用");
-
-            EventHandler handler = Saved;
-            if (handler != null)
-                handler(this, EventArgs.Empty);
-
-            if (closeAfterSave)
-            {
-                _closingAfterSave = true;
-                DialogResult = DialogResult.OK;
-                Close();
-            }
+            FinishSuccessfulApply(appliedRenames, appliedImportReplace, applied, closeAfterSave);
             return true;
         }
 

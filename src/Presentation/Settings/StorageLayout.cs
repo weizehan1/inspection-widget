@@ -59,6 +59,8 @@ namespace InspectionWidget.Presentation.Settings
         public Size UsbSelectBtnSize;
         public Size UsbClearBtnSize;
         public Size AutoClearSize;
+        public Size PrivacyModeSize;
+        public Size ReduceMotionSize;
         public Size PlanModeSize;
         public Size HideTrueSize;
         public Size HideFalseSize;
@@ -96,6 +98,8 @@ namespace InspectionWidget.Presentation.Settings
         public Rectangle PreviewBoxBounds;
 
         public Rectangle AutoClearBounds;
+        public Rectangle PrivacyModeBounds;
+        public Rectangle ReduceMotionBounds;
         public Rectangle ScaleCaptionBounds;
         public Rectangle ScaleComboBounds;
 
@@ -125,6 +129,18 @@ namespace InspectionWidget.Presentation.Settings
 
         public int CacheHits { get; private set; }
         public int CacheMisses { get; private set; }
+
+        public bool TryGetCached(StorageLayoutKey key, out StorageLayoutResult result)
+        {
+            if (_hasCache && _lastKey.Equals(key))
+            {
+                CacheHits++;
+                result = _lastResult;
+                return true;
+            }
+            result = null;
+            return false;
+        }
 
         public StorageLayoutResult Measure(StorageLayoutInput input)
         {
@@ -298,7 +314,17 @@ namespace InspectionWidget.Presentation.Settings
             // 自动清空剪贴板
             int autoH = Math.Max(m.Px(22), input.AutoClearSize.Height);
             r.AutoClearBounds = new Rectangle(cardInnerX, cy, cardInnerW, autoH);
-            cy += autoH + rowGap;
+            cy += autoH + m.Px(6);
+
+            // 回看条隐私模式（P1-04）
+            int privH = Math.Max(m.Px(22), input.PrivacyModeSize.Height);
+            r.PrivacyModeBounds = new Rectangle(cardInnerX, cy, cardInnerW, privH);
+            cy += privH + m.Px(6);
+
+            // 减少动效（P1-04）
+            int motionH = Math.Max(m.Px(22), input.ReduceMotionSize.Height);
+            r.ReduceMotionBounds = new Rectangle(cardInnerX, cy, cardInnerW, motionH);
+            cy += motionH + rowGap;
 
             // 界面缩放
             int comboH = Math.Max(inputH, m.Px(28));
