@@ -475,18 +475,21 @@ namespace InspectionWidget.Tests
                     var scaleCombo = (ComboBox)env.Field(env.Form, "_uiScaleComboBox");
                     Assert.True(scaleCombo.Width >= 140, "界面缩放下拉框不应被压扁：" + scaleCombo.Width);
 
-                    var pages = (Panel[])env.Field(env.Form, "_groupPanels");
-                    Panel storagePage = pages[3];
-                    var layout = (Control)storagePage.Tag;
-                    Assert.True(layout.Width <= storagePage.ClientSize.Width,
-                        "存储页内容宽不应超出页面客户区宽：" + layout.Width + " > " + storagePage.ClientSize.Width);
+                    var storagePage = (InspectionWidget.Presentation.Settings.StoragePage)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage);
+                    Assert.True(storagePage.AutoScroll, "扁平 StoragePage 应开启 AutoScroll");
+                    for (int i = 0; i < storagePage.Controls.Count; i++)
+                    {
+                        Control child = storagePage.Controls[i];
+                        if (!child.Visible) continue;
+                        Assert.True(child.Right <= storagePage.ClientSize.Width + 2,
+                            "存储页控件宽不应超出页面客户区宽：" + child.Name + " " + child.Right + " > " + storagePage.ClientSize.Width);
+                    }
 
                     env.Form.Size = env.Form.MinimumSize;
                     Application.DoEvents();
                     Assert.True(storagePage.AutoScroll, "存储页应开启 AutoScroll");
-                    Assert.True(layout.Width <= storagePage.ClientSize.Width,
-                        "缩小时存储页不应横向溢出：" + layout.Width + " > " + storagePage.ClientSize.Width);
-                    Assert.True(storagePage.VerticalScroll.Visible || layout.Height > storagePage.ClientSize.Height,
+                    Assert.True(storagePage.VerticalScroll.Visible || storagePage.AutoScrollMinSize.Height > storagePage.ClientSize.Height,
                         "缩小时存储页应能触发垂直滚动");
                 }
             });

@@ -4,19 +4,35 @@ using System.ComponentModel;
 
 namespace InspectionWidget.Config
 {
-    /// <summary>设备表格的一行；空名称是允许的草稿态，提交时才校验必填。</summary>
-    public sealed class DeviceDraftItem
+    /// <summary>设备表格的一行；空名称是允许的草稿态，提交时才校验必填。支持 INotifyPropertyChanged 自动联动脏状态。</summary>
+    public sealed class DeviceDraftItem : INotifyPropertyChanged
     {
+        private string _name;
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
         public DeviceDraftItem()
         {
         }
 
         public DeviceDraftItem(string name)
         {
-            Name = name;
+            _name = name;
         }
 
-        public string Name { get; set; }
+        public string Name
+        {
+            get { return _name; }
+            set
+            {
+                if (string.Equals(_name, value, StringComparison.Ordinal))
+                    return;
+                _name = value;
+                PropertyChangedEventHandler handler = PropertyChanged;
+                if (handler != null)
+                    handler(this, new PropertyChangedEventArgs("Name"));
+            }
+        }
     }
 
     /// <summary>凭据草稿行：只保存密文基线与编辑状态，不保存明文引用。</summary>

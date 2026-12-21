@@ -157,7 +157,12 @@ namespace InspectionWidget
             Controls.Add(root);
             _devicesListChangedHandler = delegate
             {
-                if (!_loading) UpdateCountAndButtons();
+                if (!_loading)
+                {
+                    _hasUncommittedChanges = true;
+                    _editVersion++;
+                    UpdateCountAndButtons();
+                }
             };
             _draft.Devices.ListChanged += _devicesListChangedHandler;
             UpdateCountAndButtons();
