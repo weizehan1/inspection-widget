@@ -86,7 +86,9 @@ namespace InspectionWidget.Tests
                             "Bottom pad < 10 logical px");
                         Assert.True(res.ShowVisitedBounds.Height == res.ResetBounds.Height,
                             "Action buttons must share equal height");
-                        Assert.True(res.ToggleBounds.Right <= cardWidth, "Toggle out of bounds");
+                        Assert.True(res.ToggleBounds.Right <= cardWidth,
+                            "Toggle out of bounds: dpi=" + dpis[i] + " scale=" + percents[j]
+                            + " cardW=" + cardWidth + " toggle=" + res.ToggleBounds + " measured=" + toggleSz);
                         Assert.True(res.RecoveryBounds.Width > 0 && res.RecoveryBounds.Height >= m.CompactButtonHeight,
                             "Recovery button sized safely even before parent shown");
 
@@ -150,7 +152,7 @@ namespace InspectionWidget.Tests
                 Assert.True(wide.NameBounds.Right <= wide.StatusBounds.Left);
 
                 DeviceRowLayoutResult narrow = DeviceRowLayout.Compute(170, 42, m, true, unmarkSz, statusSz, 20);
-                Assert.True(narrow.Stacked, "Narrow device row must stack unmark button");
+                Assert.True(narrow.Stacked, "Narrow device row must stack unmark button: unmark=" + unmarkSz + " status=" + statusSz);
                 Assert.True(narrow.RowHeight >= narrow.UnmarkBounds.Bottom);
             });
 

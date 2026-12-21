@@ -37,7 +37,8 @@ namespace InspectionWidget.Presentation.Layout
         {
             if (string.IsNullOrEmpty(text))
                 return Size.Empty;
-            Size raw = TextRenderer.MeasureText(text, font, new Size(int.MaxValue / 2, int.MaxValue / 2), ButtonFlags);
+            // Windows Win32 DrawTextEx 对 int.MaxValue/2 可能产生异常宽度；使用 Size.Empty / 合理上限。
+            Size raw = TextRenderer.MeasureText(text, font, new Size(32767, 32767), ButtonFlags);
             // 补偿 GDI/libgdiplus 轻微字距差异（+2px 安全余量）
             return new Size(Math.Max(0, raw.Width + 2), Math.Max(0, raw.Height));
         }
@@ -98,7 +99,7 @@ namespace InspectionWidget.Presentation.Layout
             if (string.IsNullOrEmpty(text))
                 return Math.Max(0, minHeight);
             int w = Math.Max(24, maxWidth);
-            Size measured = TextRenderer.MeasureText(text, font, new Size(w, int.MaxValue / 2), WrapFlags);
+            Size measured = TextRenderer.MeasureText(text, font, new Size(w, 32767), WrapFlags);
             return Math.Max(minHeight, measured.Height + 2);
         }
 
