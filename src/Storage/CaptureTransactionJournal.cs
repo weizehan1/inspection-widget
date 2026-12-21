@@ -433,6 +433,45 @@ namespace InspectionWidget.Storage
             return false;
         }
 
+        /// <summary>检查当前根目录是否存在尚未终结（非 Committed/RolledBack）的事务条目。</summary>
+        public static bool HasUnfinishedTransactionFor(
+            CaptureTxJournalDoc doc,
+            string rootPath,
+            string relPath,
+            string captureId,
+            out string phaseName)
+        {
+            phaseName = null;
+            if (doc == null || doc.Entries == null || doc.Entries.Count == 0)
+                return false;
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
+            string normRel = (relPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            for (int i = 0; i < doc.Entries.Count; i++)
+            {
+                CaptureTxJournalEntry e = doc.Entries[i];
+                if (e == null) continue;
+                if (e.Phase == CaptureTxPhase.Committed || e.Phase == CaptureTxPhase.RolledBack)
+                    continue;
+                if (!string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal))
+                    continue;
+                bool matchRel = !string.IsNullOrEmpty(normRel)
+                    && string.Equals((e.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp);
+                bool matchId = !string.IsNullOrEmpty(captureId)
+                    && (string.Equals(e.CaptureId, captureId, StringComparison.Ordinal)
+                        || string.Equals(e.PreviousCaptureId, captureId, StringComparison.Ordinal));
+                if (matchRel || matchId)
+                {
+                    phaseName = e.Phase.ToString();
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public bool TrySave(CaptureTxJournalDoc doc, out string error)
         {
             error = null;

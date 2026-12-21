@@ -570,6 +570,145 @@ namespace InspectionWidget.Storage
             return CaptureTransactionJournal.IsFrozenFor(doc, rootPath, relativePath, captureId);
         }
 
+        /// <summary>双重保险：同时校验持久化冻结清单与任何未终结事务（Prepared/ImageApplied/OwnershipRegistered/ProgressCommitted/NeedsReview）。</summary>
+        public bool HasPendingOrFrozenFor(string rootPath, string relativePath, string captureId, out string reason)
+        {
+            reason = null;
+            CaptureTxJournalDoc doc;
+            string loadErr;
+            if (!_journal.TryLoad(out doc, out loadErr))
+            {
+                reason = string.IsNullOrEmpty(loadErr) ? "事务日志不可读或已冻结" : loadErr;
+                return true;
+            }
+            if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, relativePath, captureId))
+            {
+                reason = "冻结待人工核对";
+                return true;
+            }
+            string phaseName;
+            if (CaptureTransactionJournal.HasUnfinishedTransactionFor(doc, rootPath, relativePath, captureId, out phaseName))
+            {
+                reason = "存在未终结事务（阶段 " + phaseName + "）";
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>从历史 roots/default 孤立事务日志安全迁移严格归属当前根目录的记录（不触碰其他根）。</summary>
+        public int MigrateScopedItemsFrom(string sourceJournalPath, string targetRootPath, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(sourceJournalPath) || !File.Exists(sourceJournalPath) || string.IsNullOrWhiteSpace(targetRootPath))
+                return 0;
+            if (string.Equals(
+                CaptureDirectoryLock.NormalizeScopeKey(sourceJournalPath),
+                CaptureDirectoryLock.NormalizeScopeKey(_journal.JournalPath),
+                StringComparison.Ordinal))
+                return 0;
+
+            var sourceJournal = new CaptureTransactionJournal(sourceJournalPath, new AtomicConfigWriter(), _inspector);
+            CaptureTxJournalDoc srcDoc;
+            if (!sourceJournal.TryLoad(out srcDoc, out error))
+                return 0;
+
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(targetRootPath);
+            var moveEntries = new List<CaptureTxJournalEntry>();
+            var moveFrozen = new List<CaptureFrozenItem>();
+            var moveWithdrawn = new List<CaptureWithdrawnItem>();
+
+            if (srcDoc.Entries != null)
+            {
+                for (int i = 0; i < srcDoc.Entries.Count; i++)
+                {
+                    CaptureTxJournalEntry e = srcDoc.Entries[i];
+                    if (e != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal))
+                        moveEntries.Add(e);
+                }
+            }
+            if (srcDoc.FrozenItems != null)
+            {
+                for (int i = 0; i < srcDoc.FrozenItems.Count; i++)
+                {
+                    CaptureFrozenItem f = srcDoc.FrozenItems[i];
+                    if (f != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), normRoot, StringComparison.Ordinal))
+                        moveFrozen.Add(f);
+                }
+            }
+            if (srcDoc.WithdrawnItems != null)
+            {
+                for (int i = 0; i < srcDoc.WithdrawnItems.Count; i++)
+                {
+                    CaptureWithdrawnItem w = srcDoc.WithdrawnItems[i];
+                    if (w != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal))
+                        moveWithdrawn.Add(w);
+                }
+            }
+
+            int total = moveEntries.Count + moveFrozen.Count + moveWithdrawn.Count;
+            if (total == 0)
+                return 0;
+
+            CaptureDirectoryLock dirLock;
+            CaptureTxJournalDoc dstDoc;
+            bool frozen;
+            if (!TryEnterLockedTransaction(targetRootPath, out dirLock, out dstDoc, out error, out frozen))
+                return 0;
+
+            using (dirLock)
+            {
+                if (dstDoc.Entries == null) dstDoc.Entries = new List<CaptureTxJournalEntry>();
+                if (dstDoc.FrozenItems == null) dstDoc.FrozenItems = new List<CaptureFrozenItem>();
+                if (dstDoc.WithdrawnItems == null) dstDoc.WithdrawnItems = new List<CaptureWithdrawnItem>();
+
+                for (int i = 0; i < moveEntries.Count; i++)
+                {
+                    CaptureTxJournalEntry e = moveEntries[i];
+                    if (!dstDoc.Entries.Exists(delegate(CaptureTxJournalEntry x) { return x != null && string.Equals(x.TxId, e.TxId, StringComparison.Ordinal); }))
+                        dstDoc.Entries.Add(e);
+                }
+                for (int i = 0; i < moveFrozen.Count; i++)
+                {
+                    CaptureFrozenItem f = moveFrozen[i];
+                    if (!dstDoc.FrozenItems.Exists(delegate(CaptureFrozenItem x)
+                        {
+                            return x != null
+                                && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(x.RootPath), CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), StringComparison.Ordinal)
+                                && string.Equals(x.RelativePath, f.RelativePath, StringComparison.OrdinalIgnoreCase);
+                        }))
+                        dstDoc.FrozenItems.Add(f);
+                }
+                for (int i = 0; i < moveWithdrawn.Count; i++)
+                {
+                    CaptureWithdrawnItem w = moveWithdrawn[i];
+                    if (!dstDoc.WithdrawnItems.Exists(delegate(CaptureWithdrawnItem x)
+                        {
+                            return x != null && string.Equals(x.CaptureId, w.CaptureId, StringComparison.Ordinal);
+                        }))
+                        dstDoc.WithdrawnItems.Add(w);
+                }
+
+                if (!_journal.TrySave(dstDoc, out error))
+                    return 0;
+            }
+
+            if (srcDoc.Entries != null)
+                srcDoc.Entries.RemoveAll(delegate(CaptureTxJournalEntry e) { return e != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal); });
+            if (srcDoc.FrozenItems != null)
+                srcDoc.FrozenItems.RemoveAll(delegate(CaptureFrozenItem f) { return f != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), normRoot, StringComparison.Ordinal); });
+            if (srcDoc.WithdrawnItems != null)
+                srcDoc.WithdrawnItems.RemoveAll(delegate(CaptureWithdrawnItem w) { return w != null && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal); });
+
+            int remaining = (srcDoc.Entries != null ? srcDoc.Entries.Count : 0)
+                + (srcDoc.FrozenItems != null ? srcDoc.FrozenItems.Count : 0)
+                + (srcDoc.WithdrawnItems != null ? srcDoc.WithdrawnItems.Count : 0);
+            if (remaining == 0)
+                TryDeleteQuietly(sourceJournalPath);
+            else
+                sourceJournal.TrySave(srcDoc, out error);
+            return total;
+        }
+
         /// <summary>读取当前持久化冻结清单。</summary>
         public List<CaptureFrozenItem> GetFrozenItems(out string error)
         {

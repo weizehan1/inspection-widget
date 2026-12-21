@@ -17,7 +17,7 @@ namespace InspectionWidget.Tests
 {
     public static class MainFormUiTests
     {
-        public const int CaseCount = 20;
+        public const int CaseCount = 23;
 
         private sealed class StepClock : IClock
         {
@@ -1055,6 +1055,158 @@ namespace InspectionWidget.Tests
                     box.Text = "核心A.png";
                     Application.DoEvents();
                     Assert.True(confirmBtn.Enabled);
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_ZipDialog200PercentScale_NoOverlap", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-zipdlg-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    UiTheme.UseFontScale(2.0);
+                    string outZip = Path.Combine(dir, "out.zip");
+                    using (var dlg = new DailyZipPreviewDialog(dir, new List<CaptureRecord>(), null, null, new DateTime(2026, 12, 21), outZip, 2.0))
+                    {
+                        Size beforeClient = dlg.ClientSize;
+                        var browseBtn = (Button)Field(dlg, "_browseButton");
+                        var pathBox = (TextBox)Field(dlg, "_outputPathBox");
+                        var detailsBox = (TextBox)Field(dlg, "_detailsBox");
+                        Size beforeBrowse = browseBtn.Size;
+
+                        Assert.True(dlg is ISelfScaledLayout, "DailyZipPreviewDialog 必须实现 ISelfScaledLayout 防止重复缩放！");
+                        UiTheme.ScaleLayout(dlg, 2.0);
+                        dlg.Show();
+                        Application.DoEvents();
+
+                        Assert.Equal(beforeClient.Width, dlg.ClientSize.Width);
+                        Assert.Equal(beforeClient.Height, dlg.ClientSize.Height);
+                        Assert.Equal(beforeBrowse.Width, browseBtn.Width);
+                        Assert.Equal(beforeBrowse.Height, browseBtn.Height);
+                        Assert.False(browseBtn.Bounds.IntersectsWith(detailsBox.Bounds), "200% DPI 下浏览按钮绝不得与明细框重叠！");
+                        Assert.False(browseBtn.Bounds.IntersectsWith(pathBox.Bounds), "200% DPI 下浏览按钮绝不得与路径框重叠！");
+                        Assert.True(browseBtn.Bottom < detailsBox.Top, "200% DPI 下浏览按钮下沿必须严小于明细框顶沿！");
+                    }
+                }
+                finally
+                {
+                    UiTheme.UseFontScale(1.0);
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_FirstRunSelectRoot_RebindsRealMainFormAndNoDefaultLeak", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-firstrun-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string cfgDir = Path.Combine(dir, "cfg");
+                string chosenRoot = Path.Combine(dir, "shots-real");
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(chosenRoot);
+                try
+                {
+                    string cfgPath = Path.Combine(cfgDir, "config.json");
+                    string progPath = Path.Combine(cfgDir, "progress.json");
+                    var store = new ConfigStore(new ConfigPaths { AuthoritativePath = cfgPath, IsFallback = false }, delegate { return true; });
+                    var cfg = AppConfig.CreateDefault();
+                    cfg.RootPath = null;
+                    cfg.Devices = new List<string> { "A" };
+                    Assert.True(store.Save(cfg).Saved);
+                    var clock = new StepClock { Now = new DateTime(2026, 12, 21, 14, 0, 0) };
+                    var pStore = new InspectionProgressStore(progPath);
+                    var nav = new InspectionFolderNavigator(delegate { return true; }, delegate { });
+                    string defaultLedger = Path.Combine(cfgDir, "roots", "default", "ownership.ledger.dat");
+
+                    using (var form = new TestMainForm(store, pStore, clock, new FakeWindowPickHooks(), nav, () => 1.0))
+                    {
+                        Assert.False(File.Exists(defaultLedger), "未选根前不得向 roots/default 写入账本。");
+                        string fb;
+                        bool isWarn;
+                        Assert.True(form.ApplyFirstRunSelectedRoot(chosenRoot, out fb, out isWarn), fb);
+                        Assert.False(isWarn);
+
+                        var ver = (OwnedFileVerifier)Field(form, "_ownedVerifier");
+                        string expectedIso = CaptureDirectoryLock.BuildIsolatedMetadataDir(cfgDir, chosenRoot);
+                        Assert.True(ver.LedgerPath.StartsWith(expectedIso, StringComparison.OrdinalIgnoreCase),
+                            "首次选根后必须重建至真实根目录隔离目录，实际=" + ver.LedgerPath);
+                        Assert.False(File.Exists(defaultLedger));
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_SwitchRootRebind_RunsRecoveryAndFreezesCrashEntry", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-switch-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string cfgDir = Path.Combine(dir, "cfg");
+                string rootX = Path.Combine(dir, "root-x");
+                string rootY = Path.Combine(dir, "root-y");
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(rootX);
+                Directory.CreateDirectory(rootY);
+                try
+                {
+                    var clock = new StepClock { Now = new DateTime(2026, 12, 21, 15, 0, 0) };
+                    string cfgPath = Path.Combine(cfgDir, "config.json");
+                    string progPath = Path.Combine(cfgDir, "progress.json");
+                    var store = new ConfigStore(new ConfigPaths { AuthoritativePath = cfgPath, IsFallback = false }, delegate { return true; });
+                    var pStore = new InspectionProgressStore(progPath);
+                    var cfgY = AppConfig.CreateDefault();
+                    cfgY.RootPath = rootY;
+                    cfgY.Devices = new List<string> { "A" };
+                    Assert.True(store.Save(cfgY).Saved);
+
+                    // 在根 X 预先制造未恢复的 ProgressCommitted 事务
+                    string isoX = CaptureDirectoryLock.BuildIsolatedMetadataDir(cfgDir, rootX);
+                    Directory.CreateDirectory(isoX);
+                    string relA = "2026-12-21/A.png";
+                    string fullA = Path.Combine(rootX, "2026-12-21", "A.png");
+                    Directory.CreateDirectory(Path.GetDirectoryName(fullA));
+                    using (var bmp = new Bitmap(16, 16))
+                    {
+                        bmp.Save(fullA, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    string shaA = OwnedFileVerifier.ComputeSha256Hex(fullA);
+                    var journal = new CaptureTransactionJournal(Path.Combine(isoX, "capture-tx.journal.json"), new AtomicConfigWriter(), PlatformFileIdentityInspector.Instance);
+                    string jErr;
+                    Assert.True(journal.TryUpsert(new CaptureTxJournalEntry
+                    {
+                        TxId = "tx-crash-x",
+                        OperationType = CaptureTxOperationType.NewCapture,
+                        CaptureId = "cap-crash-x",
+                        DeviceId = "dev-a",
+                        DateKey = "2026-12-21",
+                        RootPath = rootX,
+                        RelativePath = relA,
+                        Sha256Hex = shaA,
+                        LengthBytes = new FileInfo(fullA).Length,
+                        Phase = CaptureTxPhase.ProgressCommitted,
+                        UpdatedUtc = clock.Now.ToUniversalTime()
+                    }, out jErr), jErr);
+
+                    var nav = new InspectionFolderNavigator(delegate { return true; }, delegate { });
+                    using (var form = new TestMainForm(store, pStore, clock, new FakeWindowPickHooks(), nav, () => 1.0))
+                    {
+                        MethodInfo rebind = typeof(MainForm).GetMethod(
+                            "RebindCaptureServicesForRoot",
+                            BindingFlags.Instance | BindingFlags.NonPublic,
+                            null,
+                            new[] { typeof(string), typeof(bool), typeof(bool) },
+                            null);
+                        Assert.NotNull(rebind);
+                        var warnings = (List<string>)rebind.Invoke(form, new object[] { rootX, true, true });
+                        Assert.True(warnings != null && warnings.Count > 0, "切回未恢复崩溃根 X 必须触发恢复并产生冻结告警。");
+                        var coord = (CaptureCoordinator)Field(form, "_coordinator");
+                        var frozenRec = coord.FindByCaptureId("cap-crash-x");
+                        Assert.NotNull(frozenRec);
+                        Assert.Equal(CaptureRecordStatus.NeedsReview, frozenRec.Status);
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
                 }
             });
         }

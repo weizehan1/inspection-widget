@@ -549,6 +549,111 @@ namespace InspectionWidget.Storage
             return sb.ToString();
         }
 
+        /// <summary>
+        /// 从历史 roots/default 孤立归属账本安全迁移严格归属 targetRootPath 且通过物理核验的条目，
+        /// 其余条目保留原处；若源账本已清空则删除源账本文件。
+        /// </summary>
+        public int MigrateVerifiedEntriesFrom(
+            OwnedFileVerifier sourceVerifier,
+            string targetRootPath,
+            out int skippedCount,
+            out string error)
+        {
+            skippedCount = 0;
+            error = null;
+            if (sourceVerifier == null || string.IsNullOrWhiteSpace(targetRootPath))
+                return 0;
+            if (string.Equals(
+                CaptureDirectoryLock.NormalizeScopeKey(sourceVerifier.LedgerPath),
+                CaptureDirectoryLock.NormalizeScopeKey(_ledgerPath),
+                StringComparison.Ordinal))
+                return 0;
+
+            var candidates = new List<OwnershipLedgerEntry>();
+            string normTarget = NormalizeRoot(targetRootPath);
+            lock (sourceVerifier._gate)
+            {
+                if (!File.Exists(sourceVerifier._ledgerPath))
+                    return 0;
+                OwnershipLedgerDocument srcDoc;
+                if (!sourceVerifier.TryLoadFreshLocked(out srcDoc, out error))
+                    return 0;
+                if (srcDoc.Entries == null || srcDoc.Entries.Count == 0)
+                    return 0;
+                for (int i = 0; i < srcDoc.Entries.Count; i++)
+                {
+                    OwnershipLedgerEntry e = srcDoc.Entries[i];
+                    if (e != null && string.Equals(e.RootNormalized, normTarget, PathComparison()))
+                        candidates.Add(e);
+                    else
+                        skippedCount++;
+                }
+            }
+
+            if (candidates.Count == 0)
+                return 0;
+
+            var migratedIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                OwnershipLedgerEntry e = candidates[i];
+                DateTime entryDate;
+                if (!DateTime.TryParseExact(
+                    e.DateKey, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out entryDate))
+                {
+                    skippedCount++;
+                    continue;
+                }
+                string verifyReason;
+                CaptureOwnershipKind kind = sourceVerifier.VerifyFileOwnership(
+                    e.CaptureId, targetRootPath, e.DeviceId, entryDate, e.RelativePath, out verifyReason);
+                if (kind != CaptureOwnershipKind.Owned)
+                {
+                    skippedCount++;
+                    continue;
+                }
+                string regErr;
+                if (RegisterOwnedFile(
+                    e.CaptureId, targetRootPath, e.DeviceId, entryDate, e.RelativePath,
+                    e.LengthBytes, e.Sha256Hex, e.FileIdentity, out regErr))
+                {
+                    migratedIds.Add(e.CaptureId);
+                }
+                else
+                {
+                    error = regErr;
+                    skippedCount++;
+                }
+            }
+
+            if (migratedIds.Count > 0)
+            {
+                lock (sourceVerifier._gate)
+                {
+                    OwnershipLedgerDocument srcDoc;
+                    string loadErr;
+                    if (sourceVerifier.TryLoadFreshLocked(out srcDoc, out loadErr) && srcDoc.Entries != null)
+                    {
+                        srcDoc.Entries.RemoveAll(delegate(OwnershipLedgerEntry e)
+                        {
+                            return e != null && migratedIds.Contains(e.CaptureId);
+                        });
+                        if (srcDoc.Entries.Count == 0)
+                        {
+                            try { File.Delete(sourceVerifier._ledgerPath); } catch { }
+                        }
+                        else
+                        {
+                            string saveErr;
+                            sourceVerifier.TrySaveLocked(srcDoc, out saveErr);
+                        }
+                    }
+                }
+            }
+            return migratedIds.Count;
+        }
+
         private bool TryLoadFreshLocked(out OwnershipLedgerDocument doc, out string error)
         {
             doc = null;

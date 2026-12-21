@@ -27,6 +27,33 @@ namespace InspectionWidget.Planning
         private string _v1BackupPath;
         private bool _pendingRolloverUiRefresh;
         private CaptureCoordinator _coordinator;
+        private readonly object _snapshotCacheLock = new object();
+        private InspectionProgressSnapshot _cachedPreflightBaseSnapshot;
+
+        private void UpdatePreflightBaseSnapshot(InspectionProgressSnapshot snap)
+        {
+            if (snap == null) return;
+            InspectionProgressSnapshot clone = CloneSnapshotSameDay(snap);
+            lock (_snapshotCacheLock)
+            {
+                _cachedPreflightBaseSnapshot = clone;
+            }
+        }
+
+        public InspectionProgressSnapshot GetCachedSnapshotCopy()
+        {
+            lock (_snapshotCacheLock)
+            {
+                return _cachedPreflightBaseSnapshot != null
+                    ? CloneSnapshotSameDay(_cachedPreflightBaseSnapshot)
+                    : null;
+            }
+        }
+
+        public void SyncPreflightBaseSnapshotFromPlan()
+        {
+            UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
+        }
 
         /// <summary>当重置本轮、跨日换轮、重载或替换设备清单时触发，供主窗体立即失效回看条、Ctrl+Z 目标与敏感缩略图缓存。</summary>
         public event Action StateInvalidated;
@@ -57,7 +84,9 @@ namespace InspectionWidget.Planning
                     _coordinator.TransactionStore.SharedProgressLockDirectory =
                         System.IO.Path.GetDirectoryName(_progressStore.Path);
                 }
-                _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
+                InspectionProgressSnapshot currentSnap = _plan.CreateSnapshot();
+                UpdatePreflightBaseSnapshot(currentSnap);
+                _coordinator.LoadRecords(currentSnap.CaptureRecords, currentSnap.Revision);
                 if (_progressStore != null)
                 {
                     _coordinator.StrictExternalStateLoader = delegate(out InspectionProgressSnapshot snap, out string err)
@@ -102,7 +131,12 @@ namespace InspectionWidget.Planning
         {
             if (candidate == null) return null;
             string rootPath = _config != null ? _config.RootPath : null;
-            return PreflightFullSnapshotSize(candidate, rootPath, !string.IsNullOrEmpty(candidate.PreviousCaptureId), _plan.Date, _plan.RoundId);
+            InspectionProgressSnapshot cached = GetCachedSnapshotCopy();
+            DateTime date = cached != null && cached.Date != default(DateTime) ? cached.Date : _clock.Now.Date;
+            string roundId = !string.IsNullOrWhiteSpace(candidate.RoundId)
+                ? candidate.RoundId
+                : (cached != null ? cached.RoundId : null);
+            return PreflightFullSnapshotSize(candidate, rootPath, !string.IsNullOrEmpty(candidate.PreviousCaptureId), date, roundId);
         }
 
         /// <summary>
@@ -124,15 +158,28 @@ namespace InspectionWidget.Planning
                 string loadErr;
                 if (!_progressStore.TryLoad(out diskSnap, out loadErr))
                     return loadErr ?? "无法读取巡检进度以执行写前容量预检。";
-                if (diskSnap != null && diskSnap.Date.Date == date.Date
-                    && (string.IsNullOrWhiteSpace(roundId) || string.IsNullOrWhiteSpace(diskSnap.RoundId)
-                        || string.Equals(diskSnap.RoundId, roundId, StringComparison.Ordinal)))
+                if (diskSnap != null)
                 {
-                    snap = diskSnap;
+                    if (diskSnap.Date.Date > date.Date)
+                        return "巡检日期已在其他会话切换，请刷新后再操作。";
+                    if (diskSnap.Date.Date == date.Date
+                        && !string.IsNullOrWhiteSpace(roundId)
+                        && !string.IsNullOrWhiteSpace(diskSnap.RoundId)
+                        && !string.Equals(diskSnap.RoundId, roundId, StringComparison.Ordinal))
+                    {
+                        return "巡检轮次已在其他会话重置或切换，请刷新后再操作。";
+                    }
+                    if (diskSnap.Date.Date == date.Date)
+                        snap = diskSnap;
                 }
             }
             if (snap == null)
-                snap = _plan.CreateSnapshot();
+            {
+                InspectionProgressSnapshot cached = GetCachedSnapshotCopy();
+                snap = cached != null
+                    ? CloneSnapshotSameDay(cached)
+                    : CloneSnapshotForFreshDay(null, date, roundId);
+            }
 
             if (snap.Date.Date != date.Date)
             {
@@ -414,6 +461,7 @@ namespace InspectionWidget.Planning
                 if (_progressStore.TrySave(baseSnap, out error))
                 {
                     _progressSaveError = null;
+                    UpdatePreflightBaseSnapshot(baseSnap);
                     savedSnapshot = baseSnap;
                     return true;
                 }
@@ -603,6 +651,7 @@ namespace InspectionWidget.Planning
             string initialError;
             LoadProgressFromStore(false, out initialError);
             if (_config != null) _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
+            UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
         }
 
         public bool IsProgressProtected
@@ -989,9 +1038,13 @@ namespace InspectionWidget.Planning
                     _plan.ReconcileDevices(_config != null ? _config.Devices : null);
                     _plan.EnsureCurrentDay();
                     SyncCoordinatorAndNotifyInvalidated();
+                    UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
                     return true;
                 }
                 _plan.EnsureCurrentDay();
+                if (_coordinator != null)
+                    _coordinator.ClearLastCorrectable();
+                UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
                 return true;
             }
 
@@ -1058,6 +1111,7 @@ namespace InspectionWidget.Planning
                 _progressSaveError = null;
                 _plan.ReconcileDevices(_config != null ? _config.Devices : null);
                 _plan.EnsureCurrentDay();
+                UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
                 if (_coordinator != null)
                     _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
                 return true;
@@ -1074,9 +1128,13 @@ namespace InspectionWidget.Planning
                     _plan.ReconcileDevices(_config != null ? _config.Devices : null);
                     _plan.EnsureCurrentDay();
                     SyncCoordinatorAndNotifyInvalidated();
+                    UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
                     return true;
                 }
                 _plan.EnsureCurrentDay();
+                if (_coordinator != null)
+                    _coordinator.ClearLastCorrectable();
+                UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
                 return true;
             }
 
@@ -1097,7 +1155,11 @@ namespace InspectionWidget.Planning
         private void SyncCoordinatorAndNotifyInvalidated()
         {
             if (_coordinator != null)
+            {
+                _coordinator.ClearLastCorrectable();
                 _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
+            }
+            UpdatePreflightBaseSnapshot(_plan.CreateSnapshot());
             Action handler = StateInvalidated;
             if (handler != null)
                 handler();
@@ -1174,6 +1236,19 @@ namespace InspectionWidget.Planning
                 for (int i = 0; i < b.VisitedDevices.Count; i++)
                 {
                     if (!setA.Contains(b.VisitedDevices[i]))
+                        return false;
+                }
+            }
+
+            int pa = a.SavedPaths != null ? a.SavedPaths.Count : 0;
+            int pb = b.SavedPaths != null ? b.SavedPaths.Count : 0;
+            if (pa != pb) return false;
+            if (pa > 0)
+            {
+                var pathSetA = new HashSet<string>(a.SavedPaths, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < b.SavedPaths.Count; i++)
+                {
+                    if (!pathSetA.Contains(b.SavedPaths[i]))
                         return false;
                 }
             }
@@ -1331,6 +1406,7 @@ namespace InspectionWidget.Planning
                 {
                     _progressSaveError = null;
                     _plan.ApplyAuthoritativeSnapshot(nextSnap);
+                    UpdatePreflightBaseSnapshot(nextSnap);
                     if (notifyInvalidatedOnSuccess)
                         SyncCoordinatorAndNotifyInvalidated();
                     else if (mergedFromDisk && _coordinator != null)
@@ -1360,7 +1436,7 @@ namespace InspectionWidget.Planning
 
             CaptureDirectoryLock dirLock;
             string lockErr;
-            if (!CaptureDirectoryLock.TryAcquirePair(lockScopeRoot, metaDir, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr))
+            if (!CaptureDirectoryLock.TryAcquireAll(new[] { lockScopeRoot, metaDir }, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr))
             {
                 _progressSaveError = lockErr;
                 error = lockErr;
@@ -1369,9 +1445,10 @@ namespace InspectionWidget.Planning
 
             using (dirLock)
             {
+                InspectionProgressSnapshot snapshot = _plan.CreateSnapshot();
                 if (!allowOverwriteAfterBackup)
                 {
-                    // 写入前确认原文件未在外部被损坏（首次不存在允许写入）
+                    // P0-04：写入前严禁拿旧快照直接覆写磁盘！锁内强制校验 Date/RoundId/Revision/操作号/内容
                     InspectionProgressSnapshot diskSnap;
                     string loadErr;
                     if (!_progressStore.TryLoad(out diskSnap, out loadErr))
@@ -1380,12 +1457,43 @@ namespace InspectionWidget.Planning
                         error = _progressProtectError;
                         return;
                     }
+                    if (diskSnap != null)
+                    {
+                        if (diskSnap.Date.Date > snapshot.Date.Date)
+                        {
+                            error = "巡检日期已在其他会话切换，已拒绝用旧快照覆盖，请重载最新进度。";
+                            _progressSaveError = error;
+                            return;
+                        }
+                        if (diskSnap.Date.Date == snapshot.Date.Date)
+                        {
+                            bool diffRound = !string.IsNullOrWhiteSpace(snapshot.RoundId)
+                                && !string.IsNullOrWhiteSpace(diskSnap.RoundId)
+                                && !string.Equals(diskSnap.RoundId, snapshot.RoundId, StringComparison.Ordinal);
+                            if (diffRound)
+                            {
+                                error = "巡检轮次已在其他会话重置或切换，已拒绝用旧快照覆盖，请重载最新进度。";
+                                _progressSaveError = error;
+                                return;
+                            }
+                            bool revBehind = diskSnap.Revision > snapshot.Revision;
+                            bool sameRevConflict = diskSnap.Revision == snapshot.Revision
+                                && (!string.Equals(diskSnap.LastOperationId ?? string.Empty, snapshot.LastOperationId ?? string.Empty, StringComparison.Ordinal)
+                                    || !AreSnapshotsContentEqual(diskSnap, snapshot));
+                            if (revBehind || sameRevConflict)
+                            {
+                                error = "检测到磁盘进度已更新（修订 " + snapshot.Revision + " → " + diskSnap.Revision + "），已拒绝用旧快照覆盖，请重载最新进度。";
+                                _progressSaveError = error;
+                                return;
+                            }
+                        }
+                    }
                 }
 
-                InspectionProgressSnapshot snapshot = _plan.CreateSnapshot();
                 if (_progressStore.TrySave(snapshot, out error))
                 {
                     _progressSaveError = null;
+                    UpdatePreflightBaseSnapshot(snapshot);
                 }
                 else
                 {

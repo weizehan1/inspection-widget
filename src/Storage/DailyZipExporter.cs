@@ -453,12 +453,12 @@ namespace InspectionWidget.Storage
                         }
                         if (txStore != null)
                         {
-                            string freezeErr;
-                            if (txStore.IsFrozenFor(rootPath, live.RelativePath, live.CaptureId, out freezeErr))
+                            string pendingReason;
+                            if (txStore.HasPendingOrFrozenFor(rootPath, live.RelativePath, live.CaptureId, out pendingReason))
                             {
                                 result.ManifestStale = true;
-                                result.Error = "截图「" + item.EntryName + "」存在未解决的冻结事务"
-                                    + (string.IsNullOrEmpty(freezeErr) ? string.Empty : "（" + freezeErr + "）")
+                                result.Error = "截图「" + item.EntryName + "」存在未完成的事务或冻结项"
+                                    + (string.IsNullOrEmpty(pendingReason) ? string.Empty : "（" + pendingReason + "）")
                                     + "，已中止导出。";
                                 return result;
                             }
@@ -868,9 +868,9 @@ namespace InspectionWidget.Storage
             if (rec.Status == CaptureRecordStatus.NeedsReview) return "待人工核对的冻结项";
             if (txStore != null)
             {
-                string freezeErr;
-                if (txStore.IsFrozenFor(rootPath, rec.RelativePath, rec.CaptureId, out freezeErr))
-                    return string.IsNullOrEmpty(freezeErr) ? "待人工核对的冻结项" : ("冻结待核对：" + freezeErr);
+                string pendingReason;
+                if (txStore.HasPendingOrFrozenFor(rootPath, rec.RelativePath, rec.CaptureId, out pendingReason))
+                    return string.IsNullOrEmpty(pendingReason) ? "存在未终结事务或冻结项" : ("不可导出：" + pendingReason);
             }
             if (rec.IsStaged || rec.Status == CaptureRecordStatus.Staged) return "暂存目录文件";
             if (rec.Ownership != CaptureOwnershipKind.Owned) return "归属未确认或外来文件";

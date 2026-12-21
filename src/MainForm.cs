@@ -699,11 +699,9 @@ namespace InspectionWidget
             _session = new InspectionSessionController(
                 _clock, _stateMachine, _progressStore, _config, _folderNavigator);
 
-            // 初始化按根目录隔离的受保护归属验证器（生产强制 DPAPI）、事务日志与协调器（P0-01 / P0-04 / P0-05 / P0-06）
-            InitializeTransactionServices();
+            // 初始化按根目录隔离的受保护归属验证器（生产强制 DPAPI）、事务日志与协调器，并执行启动恢复与隐私同步（P0-01 / P0-04 / P0-05A / P0-06）
             _session.StateInvalidated += InvalidateTransientCaptureState;
-            _privacyMode = _config.PrivacyMode;
-            List<string> recoveryWarnings = _coordinator.RunRecoveryOnStartup(_config.RootPath);
+            List<string> recoveryWarnings = RebindCaptureServicesForRoot(_config.RootPath, true, false);
 
             BuildStaticLayout();
             BuildTrayIcon();
@@ -1540,16 +1538,108 @@ namespace InspectionWidget
 
         private void InitializeTransactionServices()
         {
+            RebindCaptureServicesForRoot(_config != null ? _config.RootPath : null, false, false);
+        }
+
+        /// <summary>
+        /// P0-05A 单一权威换根重建入口：由启动初始化、OnFirstShown 首次选根、设置换根、配置重读统一调用。
+        /// 1) 按新规范根目录重建归属验证器、事务日志与协调器（空根不落盘 roots/default）；
+        /// 2) 若存在历史 roots/default 孤立账本/日志，仅安全迁移经核验确属新根的合法项；
+        /// 3) 重新绑定协调器并按需重载最新进度；
+        /// 4) 立即对目标根执行启动故障恢复（RecoverOnStartup）并叠加持久化冻结清单；
+        /// 5) 同步 PrivacyMode 属性（触发缓存清理）。
+        /// </summary>
+        private List<string> RebindCaptureServicesForRoot(string rootPath, bool syncPrivacy)
+        {
+            return RebindCaptureServicesForRoot(rootPath, syncPrivacy, true);
+        }
+
+        private List<string> RebindCaptureServicesForRoot(string rootPath, bool syncPrivacy, bool reloadProgress)
+        {
+            var warnings = new List<string>();
             string appDataDir = Path.GetDirectoryName(_progressStore.Path) ?? Path.GetTempPath();
-            string isolatedDir = !string.IsNullOrWhiteSpace(_config.RootPath)
-                ? CaptureDirectoryLock.BuildIsolatedMetadataDir(appDataDir, _config.RootPath)
+            bool hasRoot = !string.IsNullOrWhiteSpace(rootPath);
+            string isolatedDir = hasRoot
+                ? CaptureDirectoryLock.BuildIsolatedMetadataDir(appDataDir, rootPath)
                 : Path.Combine(appDataDir, "roots", "default");
-            Directory.CreateDirectory(isolatedDir);
+            if (hasRoot)
+                Directory.CreateDirectory(isolatedDir);
+
             ICredentialProtector txProtector = _protector ?? new DpapiProtector();
             _ownedVerifier = new OwnedFileVerifier(Path.Combine(isolatedDir, "ownership.ledger.dat"), txProtector);
             _txStore = new CaptureTransactionStore(Path.Combine(isolatedDir, "capture-tx.journal.json"), _ownedVerifier, _clock);
             _coordinator = new CaptureCoordinator(_txStore, _clock);
-            _session.AttachCoordinator(_coordinator);
+            _coordinator.ActiveRootPath = rootPath;
+
+            if (hasRoot)
+            {
+                string migWarn = TryMigrateLegacyDefaultArtifacts(appDataDir, isolatedDir, rootPath, txProtector);
+                if (!string.IsNullOrEmpty(migWarn))
+                    warnings.Add(migWarn);
+            }
+
+            if (_session != null)
+            {
+                _session.AttachCoordinator(_coordinator);
+                if (reloadProgress)
+                {
+                    string reloadErr;
+                    if (!_session.RetryLoadProgress(out reloadErr) && !string.IsNullOrEmpty(reloadErr))
+                        warnings.Add(reloadErr);
+                }
+            }
+
+            if (hasRoot)
+            {
+                List<string> recWarnings = _coordinator.RunRecoveryOnStartup(rootPath);
+                if (recWarnings != null && recWarnings.Count > 0)
+                    warnings.AddRange(recWarnings);
+            }
+
+            if (syncPrivacy && _config != null)
+                PrivacyMode = _config.PrivacyMode;
+
+            return warnings;
+        }
+
+        private string TryMigrateLegacyDefaultArtifacts(
+            string appDataDir,
+            string targetIsolatedDir,
+            string targetRootPath,
+            ICredentialProtector protector)
+        {
+            string defaultDir = Path.Combine(appDataDir, "roots", "default");
+            if (!Directory.Exists(defaultDir))
+                return null;
+            if (string.Equals(
+                CaptureDirectoryLock.NormalizeScopeKey(defaultDir),
+                CaptureDirectoryLock.NormalizeScopeKey(targetIsolatedDir),
+                StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            string warn = null;
+            string defaultLedger = Path.Combine(defaultDir, "ownership.ledger.dat");
+            if (File.Exists(defaultLedger))
+            {
+                var sourceVerifier = new OwnedFileVerifier(defaultLedger, protector);
+                int skipped;
+                string migErr;
+                _ownedVerifier.MigrateVerifiedEntriesFrom(sourceVerifier, targetRootPath, out skipped, out migErr);
+                if (!string.IsNullOrEmpty(migErr))
+                    warn = "历史默认账本迁移提示：" + migErr;
+            }
+
+            string defaultJournal = Path.Combine(defaultDir, "capture-tx.journal.json");
+            if (File.Exists(defaultJournal))
+            {
+                string jErr;
+                _txStore.MigrateScopedItemsFrom(defaultJournal, targetRootPath, out jErr);
+                if (!string.IsNullOrEmpty(jErr))
+                    warn = string.IsNullOrEmpty(warn) ? ("历史默认事务日志迁移提示：" + jErr) : (warn + "；" + jErr);
+            }
+            return warn;
         }
 
         private void InvalidateTransientCaptureState()
@@ -2123,6 +2213,7 @@ namespace InspectionWidget
                 return false;
             }
 
+            string prevRoot = _config != null ? _config.RootPath : null;
             AppConfig next = load.Config ?? AppConfig.CreateDefault();
             bool autoClearChanged = ConfigStore.ShouldRebuildClipboardGuard(_config, next);
             _configWriteProtected = false;
@@ -2133,6 +2224,13 @@ namespace InspectionWidget
             string progressErr = null;
             if (_session != null)
                 _session.ReloadConfig(_config, out progressErr);
+            bool rootChanged = !string.Equals(
+                CaptureDirectoryLock.NormalizeScopeKey(prevRoot),
+                CaptureDirectoryLock.NormalizeScopeKey(_config.RootPath),
+                StringComparison.Ordinal);
+            if (rootChanged)
+                InvalidateTransientCaptureState();
+            List<string> recoveryWarnings = RebindCaptureServicesForRoot(_config.RootPath, true, true);
             if (autoClearChanged)
                 RebuildClipboardGuard();
             ApplyScaleAndRebuild(true, true);
@@ -2147,6 +2245,10 @@ namespace InspectionWidget
             {
                 string err = !string.IsNullOrEmpty(progressErr) ? progressErr : _session.ProgressError;
                 ShowPersistentFeedback("配置已重新读取，但进度保存失败：" + err, ErrorColor);
+            }
+            else if (recoveryWarnings.Count > 0)
+            {
+                ShowPersistentFeedback("配置已重新读取，但检测到待核对事项：" + recoveryWarnings[0], WarningColor);
             }
             else if (!string.IsNullOrEmpty(_hotkeyWarning))
             {
@@ -3957,6 +4059,7 @@ namespace InspectionWidget
             if (_session != null && withdrawSavedSnap != null)
             {
                 _session.Plan.ApplyAuthoritativeSnapshot(withdrawSavedSnap);
+                _session.SyncPreflightBaseSnapshotFromPlan();
             }
             _thumbCache.RemoveByPrefix(activeRec.CaptureId ?? string.Empty);
             // P1-04：撤回后立即失效同日 Ctrl+Z 快捷目标
@@ -4003,6 +4106,7 @@ namespace InspectionWidget
             if (_session != null && restoreSavedSnap != null)
             {
                 _session.Plan.ApplyAuthoritativeSnapshot(restoreSavedSnap);
+                _session.SyncPreflightBaseSnapshotFromPlan();
             }
             RebuildPlanCard();
             RebuildDeviceButtons();
@@ -4464,15 +4568,19 @@ namespace InspectionWidget
                         _configWriteProtected = false;
                         _configLoadError = null;
                         EnsureConfigLists();
+                        List<string> switchRecoveryWarnings = null;
                         if (!string.Equals(
                             CaptureDirectoryLock.NormalizeScopeKey(prevRoot),
                             CaptureDirectoryLock.NormalizeScopeKey(_config.RootPath),
                             StringComparison.Ordinal))
                         {
-                            InitializeTransactionServices();
                             InvalidateTransientCaptureState();
+                            switchRecoveryWarnings = RebindCaptureServicesForRoot(_config.RootPath, true, true);
                         }
-                        PrivacyMode = _config.PrivacyMode;
+                        else
+                        {
+                            PrivacyMode = _config.PrivacyMode;
+                        }
                         _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_config.ReduceMotion);
                         ReconcilePendingRequestAfterSettings(form.LastAppliedDeviceRenames);
                         if (_coordinator != null && form.LastAppliedDeviceRenames != null)
@@ -4502,6 +4610,10 @@ namespace InspectionWidget
                         {
                             string err = !string.IsNullOrEmpty(progressErr) ? progressErr : _session.ProgressError;
                             ShowPersistentFeedback("设置已应用，但进度保存失败：" + err, ErrorColor);
+                        }
+                        else if (switchRecoveryWarnings != null && switchRecoveryWarnings.Count > 0)
+                        {
+                            ShowPersistentFeedback("已切换根目录，检测到待核对事项：" + switchRecoveryWarnings[0], WarningColor);
                         }
                         else if (_deviceListError == null)
                         {
@@ -5885,6 +5997,7 @@ namespace InspectionWidget
                 if (_session != null && committedSnapshot != null)
                 {
                     _session.Plan.ApplyAuthoritativeSnapshot(committedSnapshot);
+                    _session.SyncPreflightBaseSnapshotFromPlan();
                 }
                 else if (_session != null && committedRec == null)
                 {
@@ -6165,22 +6278,15 @@ namespace InspectionWidget
                 }
                 if (dr == DialogResult.OK && !string.IsNullOrEmpty(dialog.SelectedPath))
                 {
-                    string chosen = dialog.SelectedPath;
-                    _config.RootPath = chosen;
-                    ConfigSaveResult saved = SaveBestEffortResult();
-                    if (saved != null && saved.Saved)
-                    {
-                        UpdateRootLabel();
-                        RefreshStateVisuals();
-                        ShowSuccessFeedback("保存目录已设置");
-                    }
+                    string feedback;
+                    bool isWarning;
+                    ApplyFirstRunSelectedRoot(dialog.SelectedPath, out feedback, out isWarning);
+                    if (isWarning)
+                        ShowPersistentFeedback(feedback, WarningColor);
+                    else if (string.Equals(feedback, "保存目录已设置", StringComparison.Ordinal))
+                        ShowSuccessFeedback(feedback);
                     else
-                    {
-                        _config.RootPath = null;
-                        UpdateRootLabel();
-                        RefreshStateVisuals();
-                        ShowFeedback("保存目录设置失败：" + (saved != null ? saved.Error : "未知错误"), true);
-                    }
+                        ShowFeedback(feedback, true);
                 }
                 else
                 {
@@ -6188,6 +6294,43 @@ namespace InspectionWidget
                     ShowFeedback("未选目录，截图暂不可用", true);
                 }
             }
+        }
+
+        internal bool ApplyFirstRunSelectedRoot(string chosen, out string feedback, out bool isWarning)
+        {
+            feedback = null;
+            isWarning = false;
+            if (string.IsNullOrWhiteSpace(chosen))
+            {
+                RefreshStateVisuals();
+                feedback = "未选目录，截图暂不可用";
+                return false;
+            }
+            string prevRoot = _config.RootPath;
+            _config.RootPath = chosen;
+            ConfigSaveResult saved = SaveBestEffortResult();
+            if (saved != null && saved.Saved)
+            {
+                InvalidateTransientCaptureState();
+                List<string> warnings = RebindCaptureServicesForRoot(_config.RootPath, true, true);
+                UpdateRootLabel();
+                RefreshStateVisuals();
+                if (warnings.Count > 0)
+                {
+                    feedback = warnings[0];
+                    isWarning = true;
+                }
+                else
+                {
+                    feedback = "保存目录已设置";
+                }
+                return true;
+            }
+            _config.RootPath = prevRoot;
+            UpdateRootLabel();
+            RefreshStateVisuals();
+            feedback = "保存目录设置失败：" + (saved != null ? saved.Error : "未知错误");
+            return false;
         }
 
         // ---------- 拖动与位置保存 ----------

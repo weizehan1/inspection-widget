@@ -344,12 +344,13 @@ namespace InspectionWidget
         }
     }
 
-    /// <summary>打包今日截图 ZIP 预览对话框：展示纳入/排除数量、原因、目标路径与取消按钮（P0-07）。</summary>
-    internal sealed class DailyZipPreviewDialog : Form
+    /// <summary>打包今日截图 ZIP 预览对话框：实现 ISelfScaledLayout 单次精确缩放，避免双重放大重叠（P0-07 / P1-02）。</summary>
+    internal sealed class DailyZipPreviewDialog : Form, ISelfScaledLayout
     {
         private readonly TextBox _outputPathBox;
         private readonly Label _summaryLabel;
         private readonly TextBox _detailsBox;
+        private readonly Button _browseButton;
         private readonly Button _exportButton;
         private readonly string _rootPath;
         private readonly System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord> _records;
@@ -366,6 +367,11 @@ namespace InspectionWidget
         public string SelectedOutputPath
         {
             get { return _outputPathBox.Text.Trim(); }
+        }
+
+        private int S(int px)
+        {
+            return (int)System.Math.Round(px * _scaleFactor);
         }
 
         public DailyZipPreviewDialog(
@@ -396,6 +402,11 @@ namespace InspectionWidget
             _date = date;
             _scaleFactor = scaleFactor > 0 ? scaleFactor : 1.0;
 
+            int pad = S(14);
+            int gap = S(8);
+            int clientW = S(560);
+            int cardInnerW = System.Math.Max(S(240), clientW - pad * 4);
+
             Text = "打包今日截图 ZIP 预览";
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -403,59 +414,52 @@ namespace InspectionWidget
             MaximizeBox = false;
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(560, 420);
-            BackColor = UiTheme.PageBackColor;
+            BackColor = UiTheme.EffectivePageBack;
             Font = UiTheme.BodyFont;
 
             var host = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = UiTheme.PageBackColor,
-                Padding = new Padding(14)
+                BackColor = UiTheme.EffectivePageBack,
+                Padding = new Padding(pad)
             };
             var card = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = UiTheme.CardBackColor,
-                Padding = new Padding(14)
+                BackColor = UiTheme.EffectiveCardBack,
+                Padding = new Padding(pad)
             };
             card.Paint += delegate(object sender, PaintEventArgs e)
             {
                 var p = (Panel)sender;
-                using (var pen = new Pen(UiTheme.BorderColor, 1f))
+                using (var pen = new Pen(UiTheme.EffectiveBorder, 1f))
                     e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
             };
 
             _summaryLabel = new Label
             {
-                Location = new Point(14, 12),
-                Size = new Size(504, 38),
+                Location = new Point(pad, S(12)),
+                Size = new Size(cardInnerW, S(40)),
                 Font = UiTheme.BodyBoldFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor
+                ForeColor = UiTheme.EffectivePrimaryText,
+                BackColor = UiTheme.EffectiveCardBack
             };
 
             var outCaption = new Label
             {
                 Text = "输出 ZIP 路径（禁止保存到截图源目录内）：",
-                Location = new Point(14, 54),
-                Size = new Size(400, 20),
+                Location = new Point(pad, _summaryLabel.Bottom + S(6)),
                 Font = UiTheme.SmallFont,
-                ForeColor = UiTheme.SecondaryTextColor,
-                BackColor = UiTheme.CardBackColor
+                ForeColor = UiTheme.EffectiveSecondaryText,
+                BackColor = UiTheme.EffectiveCardBack
             };
-            _outputPathBox = new TextBox
-            {
-                Text = defaultOutputPath ?? string.Empty,
-                Location = new Point(14, 76),
-                Width = 416,
-                Font = UiTheme.SmallFont,
-                AccessibleName = "输出 ZIP 路径"
-            };
-            var browseBtn = UiTheme.SecondaryButton("浏览…");
-            browseBtn.Location = new Point(438, 73);
-            DialogCardHelper.FitButton(browseBtn, _scaleFactor);
-            browseBtn.Click += delegate
+            outCaption.Size = new Size(cardInnerW, System.Math.Max(S(20), outCaption.GetPreferredSize(new Size(cardInnerW, 0)).Height));
+
+            int pathRowTop = outCaption.Bottom + S(4);
+            _browseButton = UiTheme.SecondaryButton("浏览…");
+            DialogCardHelper.FitButton(_browseButton, _scaleFactor);
+            _browseButton.Location = new Point(pad + cardInnerW - _browseButton.Width, pathRowTop);
+            _browseButton.Click += delegate
             {
                 using (var sfd = new SaveFileDialog())
                 {
@@ -466,31 +470,46 @@ namespace InspectionWidget
                 }
             };
 
+            _outputPathBox = new TextBox
+            {
+                Text = defaultOutputPath ?? string.Empty,
+                Font = UiTheme.SmallFont,
+                AccessibleName = "输出 ZIP 路径"
+            };
+            int pathBoxH = _outputPathBox.PreferredHeight;
+            int pathBoxY = pathRowTop + System.Math.Max(0, (_browseButton.Height - pathBoxH) / 2);
+            _outputPathBox.Location = new Point(pad, pathBoxY);
+            _outputPathBox.Width = System.Math.Max(S(120), _browseButton.Left - pad - gap);
+
+            int pathRowBottom = System.Math.Max(_browseButton.Bottom, _outputPathBox.Bottom);
+
             var listCaption = new Label
             {
                 Text = "纳入与排除明细：",
-                Location = new Point(14, 114),
-                Size = new Size(400, 20),
+                Location = new Point(pad, pathRowBottom + S(10)),
                 Font = UiTheme.SmallFont,
-                ForeColor = UiTheme.SecondaryTextColor,
-                BackColor = UiTheme.CardBackColor
+                ForeColor = UiTheme.EffectiveSecondaryText,
+                BackColor = UiTheme.EffectiveCardBack
             };
+            listCaption.Size = new Size(cardInnerW, System.Math.Max(S(20), listCaption.GetPreferredSize(new Size(cardInnerW, 0)).Height));
+
             _detailsBox = new TextBox
             {
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                Location = new Point(14, 136),
-                Size = new Size(504, 186),
+                Location = new Point(pad, listCaption.Bottom + S(4)),
+                Size = new Size(cardInnerW, S(186)),
                 Font = UiTheme.SmallFont,
-                BackColor = UiTheme.PageBackColor,
+                BackColor = UiTheme.EffectivePageBack,
+                ForeColor = UiTheme.EffectivePrimaryText,
                 AccessibleName = "打包明细清单"
             };
 
             card.Controls.Add(_summaryLabel);
             card.Controls.Add(outCaption);
             card.Controls.Add(_outputPathBox);
-            card.Controls.Add(browseBtn);
+            card.Controls.Add(_browseButton);
             card.Controls.Add(listCaption);
             card.Controls.Add(_detailsBox);
             host.Controls.Add(card);
@@ -502,9 +521,13 @@ namespace InspectionWidget
             DialogCardHelper.FitButton(_exportButton, _scaleFactor);
 
             var cancel = UiTheme.SecondaryButton("取消");
-            cancel.Margin = new Padding(0, 0, 8, 0);
+            cancel.Margin = new Padding(0, 0, gap, 0);
             cancel.DialogResult = DialogResult.Cancel;
             DialogCardHelper.FitButton(cancel, _scaleFactor);
+
+            int dockMinH = System.Math.Max(S(56), System.Math.Max(_exportButton.Height, cancel.Height) + S(22));
+            buttons.Padding = new Padding(pad, S(11), pad, S(11));
+            buttons.MinimumSize = new Size(0, dockMinH);
 
             buttons.Controls.Add(_exportButton);
             buttons.Controls.Add(cancel);
@@ -512,6 +535,9 @@ namespace InspectionWidget
             Controls.Add(buttons);
             AcceptButton = _exportButton;
             CancelButton = cancel;
+
+            int cardH = _detailsBox.Bottom + pad;
+            ClientSize = new Size(clientW, cardH + pad * 2 + dockMinH);
 
             _pathDebounceTimer = new Timer { Interval = 180 };
             _pathDebounceTimer.Tick += delegate

@@ -138,15 +138,15 @@ namespace InspectionWidget.Presentation.Controls
                 if (ViewRequested != null && !string.IsNullOrEmpty(_currentPath))
                     ViewRequested(_currentPath);
             };
-            _recaptureButton = MakeIconButton("重截", fonts.Small, "原位重新截取此设备（Ctrl+Z）", VectorIconKind.Refresh, UiTheme.AccentColor);
-            _recaptureButton.ForeColor = UiTheme.AccentColor;
+            _recaptureButton = MakeIconButton("重截", fonts.Small, "原位重新截取此设备（Ctrl+Z）", VectorIconKind.Refresh, UiTheme.EffectiveAccent);
+            _recaptureButton.ForeColor = UiTheme.EffectiveAccent;
             _recaptureButton.Click += delegate
             {
                 if (RecaptureRequested != null && !string.IsNullOrEmpty(_currentDevice))
                     RecaptureRequested(_currentDevice);
             };
             _unmarkButton = MakeButton("撤销", fonts.Small, "撤销此设备已点标记");
-            _unmarkButton.ForeColor = UiTheme.ErrorColor;
+            _unmarkButton.ForeColor = UiTheme.IsHighContrast() ? UiTheme.EffectivePrimaryText : UiTheme.ErrorColor;
             _unmarkButton.Click += delegate
             {
                 if (UnmarkRequested != null && !string.IsNullOrEmpty(_currentDevice))
@@ -158,7 +158,7 @@ namespace InspectionWidget.Presentation.Controls
                 var btn = (Button)sender;
                 int s = Math.Max(10, Math.Min(btn.Width, btn.Height) - _metrics.Px(12));
                 var rect = new Rectangle((btn.Width - s) / 2, (btn.Height - s) / 2, s, s);
-                VectorIcons.Draw(e.Graphics, VectorIconKind.Close, rect, UiTheme.SecondaryTextColor, 1.6f);
+                VectorIcons.Draw(e.Graphics, VectorIconKind.Close, rect, UiTheme.EffectiveSecondaryText, 1.6f);
             };
             _closeButton.Click += delegate { Dismiss(true); };
 
@@ -386,7 +386,7 @@ namespace InspectionWidget.Presentation.Controls
         {
             base.OnPaint(e);
             if (Width <= 1 || Height <= 1) return;
-            using (var pen = new Pen(UiTheme.SuccessBorderColor, 1f))
+            using (var pen = new Pen(UiTheme.IsHighContrast() ? UiTheme.EffectiveBorder : UiTheme.SuccessBorderColor, 1f))
             {
                 e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
             }
@@ -394,7 +394,7 @@ namespace InspectionWidget.Presentation.Controls
             {
                 double ratio = Math.Max(0.0, Math.Min(1.0, _remainingMs / (double)DefaultDurationMs));
                 int barW = (int)Math.Round(Width * ratio);
-                using (var brush = new SolidBrush(UiTheme.SuccessColor))
+                using (var brush = new SolidBrush(UiTheme.IsHighContrast() ? UiTheme.EffectiveAccent : UiTheme.SuccessColor))
                 {
                     e.Graphics.FillRectangle(brush, 0, Height - 2, barW, 2);
                 }
@@ -414,7 +414,7 @@ namespace InspectionWidget.Presentation.Controls
                 Cursor = Cursors.Hand,
                 AccessibleName = accessibleName
             };
-            btn.FlatAppearance.BorderColor = UiTheme.ControlBorderColor;
+            btn.FlatAppearance.BorderColor = UiTheme.EffectiveBorder;
             btn.FlatAppearance.BorderSize = 1;
             return btn;
         }

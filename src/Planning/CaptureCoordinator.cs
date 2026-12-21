@@ -84,6 +84,11 @@ namespace InspectionWidget.Planning
             get { return _lastCorrectable == null ? null : _lastCorrectable.Clone(); }
         }
 
+        public void ClearLastCorrectable()
+        {
+            _lastCorrectable = null;
+        }
+
         public int Revision
         {
             get { return _revision; }
@@ -268,7 +273,7 @@ namespace InspectionWidget.Planning
                 delegate
                 {
                     string reloadErr;
-                    if (!TryReloadExternalState(out reloadErr))
+                    if (!TryReloadExternalState(date, roundId, out reloadErr))
                         return reloadErr;
                     nextRev = _revision + 1;
                     return null;
@@ -405,9 +410,9 @@ namespace InspectionWidget.Planning
                 true,
                 delegate
                 {
-                    // 锁内重新读取最新索引，严格校验 TargetCaptureId、状态与修订
+                    // 锁内重新读取最新索引，严格校验 Date、RoundId、TargetCaptureId、状态与修订
                     string reloadErr;
-                    if (!TryReloadExternalState(out reloadErr))
+                    if (!TryReloadExternalState(date, target.RoundId, out reloadErr))
                         return reloadErr;
                     CaptureRecord live = FindByCaptureId(target.CaptureId);
                     if (live == null)
@@ -768,8 +773,14 @@ namespace InspectionWidget.Planning
 
         private bool TryReloadExternalState(out string error)
         {
+            return TryReloadExternalState(default(DateTime), null, out error);
+        }
+
+        private bool TryReloadExternalState(DateTime expectedDate, string expectedRoundId, out string error)
+        {
             error = null;
             DateTime today = _clock.Now.Date;
+            DateTime compareDate = expectedDate != default(DateTime) ? expectedDate.Date : today;
             ExternalStateLoadDelegate strict = StrictExternalStateLoader;
             if (strict != null)
             {
@@ -782,15 +793,28 @@ namespace InspectionWidget.Planning
                 }
                 if (snap != null)
                 {
-                    if (snap.Date != default(DateTime) && snap.Date.Date < today)
+                    if (snap.Date != default(DateTime) && snap.Date.Date < compareDate)
                     {
                         // P0-02：跨日后绝不把昨日记录重载回今日协调器！
                         _records.Clear();
+                        _lastCorrectable = null;
                         return true;
+                    }
+                    if (snap.Date != default(DateTime) && snap.Date.Date > compareDate)
+                    {
+                        error = "巡检日期已在其他会话切换（" + snap.Date.ToString("yyyy-MM-dd") + "），已拒绝写入图片。";
+                        return false;
                     }
                     if (snap.Date != default(DateTime) && snap.Date.Date > today)
                     {
                         error = "巡检进度日期（" + snap.Date.ToString("yyyy-MM-dd") + "）晚于当前系统日期，已拒绝覆盖。";
+                        return false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(expectedRoundId)
+                        && !string.IsNullOrWhiteSpace(snap.RoundId)
+                        && !string.Equals(snap.RoundId, expectedRoundId, StringComparison.Ordinal))
+                    {
+                        error = "巡检轮次已在其他会话重置或切换，已拒绝写入图片，请刷新后再操作。";
                         return false;
                     }
                     LoadRecords(snap.CaptureRecords, snap.Revision);
@@ -803,14 +827,27 @@ namespace InspectionWidget.Planning
                 InspectionProgressSnapshot snap = loader();
                 if (snap != null)
                 {
-                    if (snap.Date != default(DateTime) && snap.Date.Date < today)
+                    if (snap.Date != default(DateTime) && snap.Date.Date < compareDate)
                     {
                         _records.Clear();
+                        _lastCorrectable = null;
                         return true;
+                    }
+                    if (snap.Date != default(DateTime) && snap.Date.Date > compareDate)
+                    {
+                        error = "巡检日期已在其他会话切换，已拒绝写入图片。";
+                        return false;
                     }
                     if (snap.Date != default(DateTime) && snap.Date.Date > today)
                     {
                         error = "巡检进度日期晚于当前系统日期，已拒绝覆盖。";
+                        return false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(expectedRoundId)
+                        && !string.IsNullOrWhiteSpace(snap.RoundId)
+                        && !string.Equals(snap.RoundId, expectedRoundId, StringComparison.Ordinal))
+                    {
+                        error = "巡检轮次已在其他会话重置或切换，已拒绝写入图片，请刷新后再操作。";
                         return false;
                     }
                     LoadRecords(snap.CaptureRecords, snap.Revision);
