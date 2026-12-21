@@ -295,12 +295,12 @@ namespace InspectionWidget
                 Padding = new Padding(0, 2, 0, 0)
             };
             var importButton = UiTheme.PrimaryButton("导入到草稿");
-            importButton.Width = 120;
             importButton.Margin = new Padding(0);
+            DialogCardHelper.FitButton(importButton, 1.0);
             importButton.Click += delegate { Accept(); };
             var cancelButton = UiTheme.SecondaryButton("取消");
-            cancelButton.Width = 88;
             cancelButton.Margin = new Padding(0, 0, 8, 0);
+            DialogCardHelper.FitButton(cancelButton, 1.0);
             cancelButton.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             buttons.Controls.Add(importButton);
             buttons.Controls.Add(cancelButton);
@@ -341,7 +341,7 @@ namespace InspectionWidget
         private void UpdateMode()
         {
             bool replace = _replaceRadio.Checked;
-            _importRootCheck.Enabled = replace && _document.Has("RootPath");
+            _importRootCheck.Enabled = replace && (_document.Has("RootPath") || _document.Has("UsbSyncRootPath"));
             _replaceCredentialsCheck.Enabled = replace && _document.CredentialsPresent;
             _restoreLocalCheck.Enabled = replace && _document.IsFullBackup;
             if (!replace)

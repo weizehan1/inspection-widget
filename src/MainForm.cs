@@ -11,6 +11,7 @@ using InspectionWidget.Credentials;
 using InspectionWidget.Links;
 using InspectionWidget.Native;
 using InspectionWidget.Planning;
+using InspectionWidget.Presentation.Layout;
 using IClock = InspectionWidget.Storage.IClock;
 using InspectionFolderNavigator = InspectionWidget.Storage.InspectionFolderNavigator;
 using ScreenshotSaver = InspectionWidget.Storage.ScreenshotSaver;
@@ -75,6 +76,15 @@ namespace InspectionWidget
         }
 
         private int M(int value) { return PanelLayout.Scale(value, ScaleFactor); }
+
+        private WindowMetrics CurrentMetrics
+        {
+            get
+            {
+                int scalePercent = _config != null ? _config.UiScalePercent : UiScale.DefaultPercent;
+                return WindowMetrics.FromDpi(GetSystemDpiScale() * WindowMetrics.BaseDpi, scalePercent);
+            }
+        }
 
         private int PanelWidthNow { get { return PanelLayout.ScaledSchemeBPanelWidth(ScaleFactor); } }
 
@@ -302,6 +312,7 @@ namespace InspectionWidget
         {
             public string Device;
             public bool Visited;
+            public bool ShowUnmark;
             public bool Hovered;
             public Color BaseBackColor = ButtonBackColor;
             public Panel Panel;
@@ -934,9 +945,10 @@ namespace InspectionWidget
             {
                 Appearance = Appearance.Button,
                 FlatStyle = FlatStyle.Flat,
-                Text = "计划",
+                Text = "已关闭",
                 Font = font11,
                 AutoSize = false,
+                UseCompatibleTextRendering = false,
                 TextAlign = ContentAlignment.MiddleCenter,
                 Cursor = Cursors.Hand,
                 AccessibleName = "开启或关闭今日巡检计划"
@@ -948,6 +960,7 @@ namespace InspectionWidget
                 Text = "恢复进度",
                 Font = font11,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = UiTheme.ErrorSoftColor,
                 ForeColor = ErrorColor,
                 Visible = false,
@@ -1006,6 +1019,7 @@ namespace InspectionWidget
                 Text = "查看已点过",
                 Font = font11,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = PanelBackColor,
                 ForeColor = SecondaryTextColor,
                 Cursor = Cursors.Hand,
@@ -1021,6 +1035,7 @@ namespace InspectionWidget
                 Text = "重置本轮",
                 Font = font11,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = PanelBackColor,
                 ForeColor = ErrorColor,
                 Cursor = Cursors.Hand,
@@ -1168,6 +1183,7 @@ namespace InspectionWidget
                 Text = "从 U盘同步",
                 Font = font12,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = SurfaceColor,
                 ForeColor = PrimaryTextColor,
                 Cursor = Cursors.Hand,
@@ -1191,6 +1207,7 @@ namespace InspectionWidget
                 Text = "打开巡检文件夹",
                 Font = font13Bold,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = AccentColor,
                 ForeColor = Color.White,
                 Padding = new Padding(M(22), 0, M(26), 0),
@@ -1286,37 +1303,69 @@ namespace InspectionWidget
             _feedbackLabel.Size = new Size(fullContent, M(22));
             _feedbackLabel.Location = new Point(margin, M(6));
 
+            WindowMetrics metrics = CurrentMetrics;
             int actionRowY = M(32);
-            int actionRowH = M(28);
+            int actionRowH = Math.Max(metrics.CompactButtonHeight, TextMetrics.MeasureButtonSize("从 U盘同步", Font12, metrics, true).Height);
             _usbSyncButton.Font = Font12;
             _usbSyncButton.Size = new Size(fullContent, actionRowH);
             _usbSyncButton.Location = new Point(margin, actionRowY);
 
+            int openRowY = actionRowY + actionRowH + M(6);
+            int openRowH = Math.Max(metrics.StandardButtonHeight, TextMetrics.MeasureButtonSize("打开巡检文件夹", Font13Bold, metrics, false, 0, M(22), M(26)).Height);
             _openFolderButton.Font = Font13Bold;
-            _openFolderButton.Size = new Size(fullContent, M(34));
+            _openFolderButton.Size = new Size(fullContent, openRowH);
             _openFolderButton.Padding = new Padding(M(22), 0, M(26), 0);
-            _openFolderButton.Location = new Point(margin, M(66));
+            _openFolderButton.Location = new Point(margin, openRowY);
             _rootLabel.Font = Font11;
             _rootLabel.Size = new Size(fullContent, M(18));
-            _rootLabel.Location = new Point(margin, M(104));
+            _rootLabel.Location = new Point(margin, openRowY + openRowH + M(4));
+            int footerH = Math.Max(M(PanelLayout.SchemeBFooterHeight), _rootLabel.Bottom + M(6));
+            _bottomPanel.Size = new Size(w, footerH);
+        }
+
+        private PlanCardLayoutResult ComputePlanCardLayout(int cardWidth)
+        {
+            WindowMetrics metrics = CurrentMetrics;
+            bool enabled = _session != null && _session.PlanModeEnabled;
+            bool showRecovery = _session != null && _session.HasProgressError;
+            bool showVisited = enabled && _session.HideVisitedDevices;
+
+            Size titleSz = TextMetrics.MeasureSingleLine("今日巡检计划", Font12Bold);
+            Size toggleSz = TextMetrics.MeasureLongestButtonSize(
+                new[] { "已开启", "已关闭" }, Font11, metrics, true);
+            Size recoverySz = TextMetrics.MeasureLongestButtonSize(
+                new[] { "恢复进度", "重试保存" }, Font11, metrics, true);
+            Size progressSz = TextMetrics.MeasureSingleLine("已点过", Font12);
+            string countText = _planCountLabel != null ? _planCountLabel.Text : "0 / 0";
+            Size countSz = TextMetrics.MeasureSingleLine(countText, Font18BoldMono);
+            Size showVisitedSz = TextMetrics.MeasureLongestButtonSize(
+                new[] { "查看已点过", "只看未点过" }, Font11, metrics, true);
+            Size resetSz = TextMetrics.MeasureButtonSize("重置本轮", Font11, metrics, true);
+
+            return PlanCardLayout.Compute(new PlanCardLayoutInput
+            {
+                CardWidth = cardWidth,
+                PlanModeEnabled = enabled,
+                ShowRecoveryButton = showRecovery,
+                ShowVisitedButton = showVisited,
+                TitleSize = titleSz,
+                ToggleSize = toggleSz,
+                RecoverySize = recoverySz,
+                ProgressLabelSize = progressSz,
+                CountLabelSize = countSz,
+                ShowVisitedSize = showVisitedSz,
+                ResetSize = resetSz
+            }, metrics);
         }
 
         private int ComputePlanCardHeight()
         {
-            if (_session != null && _session.PlanModeEnabled)
-            {
-                int padY = M(8);
-                int row2Y = padY + M(22);
-                int countH = _planCountLabel != null
-                    ? (_planCountLabel.PreferredHeight > 0 ? _planCountLabel.PreferredHeight : _planCountLabel.Height)
-                    : 0;
-                int barY = row2Y + Math.Max(M(24), countH + M(2));
-                int trackH = Math.Max(4, M(6));
-                int actionY = barY + trackH + M(8);
-                int actionH = M(22);
-                return Math.Max(M(100), actionY + actionH + padY);
-            }
-            return M(36);
+            return ComputePlanCardLayout(ContentWidthNow).CardHeight;
+        }
+
+        private int ComputePlanCardHeight(int cardWidth)
+        {
+            return ComputePlanCardLayout(cardWidth).CardHeight;
         }
 
         private int ComputeQuickLinksHeight()
@@ -1343,6 +1392,11 @@ namespace InspectionWidget
 
         private int ComputeDevicesZoneHeight()
         {
+            return ComputeDevicesZoneHeight(ContentWidthNow);
+        }
+
+        private int ComputeDevicesZoneHeight(int innerWidth)
+        {
             if (_config != null && _config.IsDeviceCollapsed)
                 return 0;
             int count = _deviceDisplay != null ? _deviceDisplay.Items.Count : 0;
@@ -1352,8 +1406,26 @@ namespace InspectionWidget
                     ? M(58)
                     : M(46);
             }
-            return count * M(PanelLayout.SchemeBDeviceRowHeight)
-                + (count - 1) * M(PanelLayout.SchemeBDeviceRowGap);
+            int gap = M(PanelLayout.SchemeBDeviceRowGap);
+            int total = 0;
+            for (int i = 0; i < count; i++)
+            {
+                DeviceRowLayoutResult rowLayout = ComputeDeviceRowLayout(innerWidth, _deviceDisplay.Items[i].Visited);
+                total += rowLayout.RowHeight;
+                if (i < count - 1) total += gap;
+            }
+            return total;
+        }
+
+        private DeviceRowLayoutResult ComputeDeviceRowLayout(int rowWidth, bool showUnmark)
+        {
+            WindowMetrics metrics = CurrentMetrics;
+            int baseRowH = Math.Max(M(PanelLayout.SchemeBDeviceRowHeight), metrics.CompactButtonHeight + M(8));
+            Size unmarkSz = TextMetrics.MeasureButtonSize("恢复未点", Font11, metrics, true);
+            Size statusSz = TextMetrics.MeasureLongestButtonSize(
+                new[] { "待截图", "已点过", "等待选窗", "截图中" }, Font11, metrics, true, 0);
+            int nameH = TextMetrics.MeasureSingleLine("设备名称", Font13Bold).Height;
+            return DeviceRowLayout.Compute(rowWidth, baseRowH, metrics, showUnmark, unmarkSz, new Size(statusSz.Width, nameH), nameH);
         }
 
         private int ComputeScrollContentHeight()
@@ -1374,9 +1446,12 @@ namespace InspectionWidget
 
         private int ComputeCurrentHeight()
         {
+            int bottomHeight = _bottomPanel != null && _bottomPanel.Height > 0
+                ? _bottomPanel.Height
+                : M(PanelLayout.SchemeBFooterHeight);
             int natural = M(PanelLayout.SchemeBHeaderHeight)
                 + ComputeScrollContentHeight()
-                + M(PanelLayout.SchemeBFooterHeight);
+                + bottomHeight;
             int workingHeight = Screen.FromControl(this).WorkingArea.Height;
             return PanelLayout.ClampHeight(natural, workingHeight, M(8));
         }
@@ -1385,7 +1460,9 @@ namespace InspectionWidget
         private void LayoutSections()
         {
             int titleHeight = M(PanelLayout.SchemeBHeaderHeight);
-            int bottomHeight = M(PanelLayout.SchemeBFooterHeight);
+            int bottomHeight = _bottomPanel != null && _bottomPanel.Height > 0
+                ? _bottomPanel.Height
+                : M(PanelLayout.SchemeBFooterHeight);
             int scrollHeight = Math.Max(0, ClientSize.Height - titleHeight - bottomHeight);
             int totalContentHeight = ComputeScrollContentHeight();
             bool needsVScroll = totalContentHeight > scrollHeight;
@@ -1411,10 +1488,11 @@ namespace InspectionWidget
                 M(PanelLayout.SchemeBQuickLinkHeight), M(PanelLayout.SchemeBQuickLinkGap));
             y += quickH + M(10);
 
-            int planH = ComputePlanCardHeight();
+            PlanCardLayoutResult planLayout = ComputePlanCardLayout(innerWidth);
+            int planH = planLayout.CardHeight;
             int planCardY = y;
             _planCardPanel.Size = new Size(innerWidth, planH);
-            LayoutPlanCardInner(innerWidth);
+            ApplyPlanCardLayout(planLayout);
             y += planH + M(10);
 
             int credHeaderY = y;
@@ -1441,7 +1519,7 @@ namespace InspectionWidget
                 M(3));
             y += headerH;
 
-            int devH = ComputeDevicesZoneHeight();
+            int devH = ComputeDevicesZoneHeight(innerWidth);
             if (devH > 0) y += M(4);
             int devZoneY = y;
             _deviceZonePanel.Size = new Size(hostWidth, devH);
@@ -1480,26 +1558,30 @@ namespace InspectionWidget
             _bottomPanel.Location = new Point(0, ClientSize.Height - bottomHeight);
         }
 
+        /// <summary>
+        /// 仅依据业务状态（绝不读取子控件 Visible）定位计划卡内部控件。
+        /// </summary>
         private void LayoutPlanCardInner(int cardWidth)
         {
-            int leftPad = M(14);
-            int rightPad = M(12);
-            int padY = M(8);
-            int innerW = Math.Max(M(120), cardWidth - leftPad - rightPad);
+            ApplyPlanCardLayout(ComputePlanCardLayout(cardWidth));
+        }
 
-            _planTitleLabel.Location = new Point(leftPad, padY + M(2));
-            int toggleW = M(54);
-            int toggleH = M(20);
-            _planToggleButton.Size = new Size(toggleW, toggleH);
-            _planToggleButton.Location = new Point(cardWidth - rightPad - toggleW, padY);
-            if (_planRecoveryButton != null && _planRecoveryButton.Visible)
+        private void ApplyPlanCardLayout(PlanCardLayoutResult layout)
+        {
+            bool enabled = _session != null && _session.PlanModeEnabled;
+            bool showRecovery = _session != null && _session.HasProgressError;
+            bool showVisited = enabled && _session.HideVisitedDevices;
+
+            _planTitleLabel.Bounds = layout.TitleBounds;
+            _planToggleButton.Bounds = layout.ToggleBounds;
+
+            if (_planRecoveryButton != null)
             {
-                int recW = M(72);
-                _planRecoveryButton.Size = new Size(recW, toggleH);
-                _planRecoveryButton.Location = new Point(Math.Max(leftPad, _planToggleButton.Left - recW - M(6)), padY);
+                _planRecoveryButton.Visible = showRecovery;
+                if (showRecovery && layout.RecoveryBounds != Rectangle.Empty)
+                    _planRecoveryButton.Bounds = layout.RecoveryBounds;
             }
 
-            bool enabled = _session != null && _session.PlanModeEnabled;
             _planProgressLabel.Visible = enabled;
             _planCountLabel.Visible = enabled;
             _planTrackPanel.Visible = enabled;
@@ -1509,37 +1591,24 @@ namespace InspectionWidget
             if (!enabled)
                 return;
 
-            int row2Y = padY + M(22);
-            int countH = _planCountLabel.PreferredHeight > 0 ? _planCountLabel.PreferredHeight : _planCountLabel.Height;
-            int countW = _planCountLabel.PreferredWidth > 0 ? _planCountLabel.PreferredWidth : _planCountLabel.Width;
-            int progressH = _planProgressLabel.PreferredHeight > 0 ? _planProgressLabel.PreferredHeight : _planProgressLabel.Height;
-            _planCountLabel.Location = new Point(Math.Max(leftPad, cardWidth - rightPad - countW), row2Y);
-            _planProgressLabel.Location = new Point(leftPad, row2Y + Math.Max(0, (countH - progressH) / 2));
+            _planCountLabel.Bounds = layout.CountLabelBounds;
+            _planProgressLabel.Bounds = layout.ProgressLabelBounds;
 
-            int barY = row2Y + Math.Max(M(24), countH + M(2));
-            int trackH = Math.Max(4, M(6));
-            _planTrackPanel.Size = new Size(innerW, trackH);
-            _planTrackPanel.Location = new Point(leftPad, barY);
+            _planTrackPanel.Bounds = layout.TrackBounds;
             _planTrackPanel.Invalidate();
             int total = _session.Plan.TotalCount;
             int visited = _session.Plan.VisitedCount;
+            int trackH = layout.TrackBounds.Height;
+            int innerW = layout.TrackBounds.Width;
             int fillW = total > 0 ? (int)Math.Round(innerW * ((double)visited / total)) : 0;
-            if (visited > 0 && fillW < trackH) fillW = trackH;
+            if (visited > 0 && fillW < trackH) fillW = Math.Min(innerW, trackH);
             _planFillPanel.Size = new Size(Math.Min(innerW, fillW), trackH);
 
-            int actionY = barY + trackH + M(8);
-            _planActionPanel.Size = new Size(innerW, M(22));
-            _planActionPanel.Location = new Point(leftPad, actionY);
-            int resetW = M(68);
-            int showW = M(82);
-            _resetRoundButton.Size = new Size(resetW, M(20));
-            _resetRoundButton.Location = new Point(innerW - resetW, 0);
-            _showVisitedButton.Visible = _session.HideVisitedDevices;
-            if (_showVisitedButton.Visible)
-            {
-                _showVisitedButton.Size = new Size(showW, M(20));
-                _showVisitedButton.Location = new Point(Math.Max(0, _resetRoundButton.Left - showW - M(6)), 0);
-            }
+            _planActionPanel.Bounds = layout.ActionPanelBounds;
+            _resetRoundButton.Bounds = layout.ResetBounds;
+            _showVisitedButton.Visible = showVisited;
+            if (showVisited && layout.ShowVisitedBounds != Rectangle.Empty)
+                _showVisitedButton.Bounds = layout.ShowVisitedBounds;
         }
 
         private void LayoutTwoColumnControls(List<Control> items, Panel host, int innerWidth, int rowHeight, int gap)
@@ -1553,16 +1622,44 @@ namespace InspectionWidget
                 items[0].Location = new Point(margin, 0);
                 return;
             }
+            WindowMetrics metrics = CurrentMetrics;
             int colW = Math.Max(M(60), (innerWidth - gap) / 2);
             int rightColW = Math.Max(M(60), innerWidth - gap - colW);
+            bool singleColumn = false;
+            int minH = Math.Max(rowHeight, metrics.CompactButtonHeight);
+            for (int i = 0; i < items.Count; i++)
+            {
+                var btn = items[i] as Button;
+                if (btn != null)
+                {
+                    btn.UseCompatibleTextRendering = false;
+                    int reserveRight = M(20);
+                    Size needed = TextMetrics.MeasureButtonSize(
+                        btn.Text ?? string.Empty, btn.Font, metrics, true, 1, M(4), reserveRight);
+                    if (needed.Height > minH) minH = needed.Height;
+                    if (needed.Width > colW && innerWidth >= needed.Width)
+                        singleColumn = true;
+                }
+            }
+            if (singleColumn)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    items[i].Size = new Size(innerWidth, minH);
+                    items[i].Location = new Point(margin, i * (minH + gap));
+                }
+                if (host != null)
+                    host.Height = items.Count * minH + Math.Max(0, items.Count - 1) * gap;
+                return;
+            }
             for (int i = 0; i < items.Count; i++)
             {
                 int col = i % 2;
                 int row = i / 2;
                 int x = col == 0 ? margin : (margin + colW + gap);
                 int w = col == 0 ? colW : rightColW;
-                int y = row * (rowHeight + gap);
-                items[i].Size = new Size(w, rowHeight);
+                int y = row * (minH + gap);
+                items[i].Size = new Size(w, minH);
                 items[i].Location = new Point(x, y);
             }
         }
@@ -1583,39 +1680,34 @@ namespace InspectionWidget
                 return;
             }
 
-            int rowH = M(PanelLayout.SchemeBDeviceRowHeight);
             int gap = M(PanelLayout.SchemeBDeviceRowGap);
+            int y = 0;
             for (int i = 0; i < _deviceRows.Count; i++)
             {
                 DeviceRowWidget row = _deviceRows[i];
-                row.Panel.Size = new Size(innerWidth, rowH);
-                row.Panel.Location = new Point(margin, i * (rowH + gap));
-                LayoutSingleDeviceRow(row, innerWidth, rowH);
+                DeviceRowLayoutResult rowLayout = ComputeDeviceRowLayout(innerWidth, row.ShowUnmark);
+                row.Panel.Bounds = new Rectangle(margin, y, innerWidth, rowLayout.RowHeight);
+                ApplyDeviceRowLayout(row, rowLayout);
+                y += rowLayout.RowHeight + gap;
             }
         }
 
+        /// <summary>仅依据 row.ShowUnmark 业务状态定位，绝不读取 UnmarkButton.Visible。</summary>
         private void LayoutSingleDeviceRow(DeviceRowWidget row, int width, int height)
         {
-            int leftX = M(34);
-            int rightPad = M(10);
-            int rightEdge = width - rightPad;
+            ApplyDeviceRowLayout(row, ComputeDeviceRowLayout(width, row.ShowUnmark));
+        }
 
-            if (row.UnmarkButton != null && row.UnmarkButton.Visible)
+        private void ApplyDeviceRowLayout(DeviceRowWidget row, DeviceRowLayoutResult layout)
+        {
+            if (row.UnmarkButton != null)
             {
-                int btnW = M(56);
-                int btnH = M(20);
-                row.UnmarkButton.Size = new Size(btnW, btnH);
-                row.UnmarkButton.Location = new Point(rightEdge - btnW, (height - btnH) / 2);
-                rightEdge = row.UnmarkButton.Left - M(6);
+                row.UnmarkButton.Visible = row.ShowUnmark;
+                if (row.ShowUnmark && layout.UnmarkBounds != Rectangle.Empty)
+                    row.UnmarkButton.Bounds = layout.UnmarkBounds;
             }
-
-            int statusW = M(66);
-            row.StatusLabel.Size = new Size(statusW, M(20));
-            row.StatusLabel.Location = new Point(rightEdge - statusW, (height - M(20)) / 2);
-
-            int nameW = Math.Max(M(40), row.StatusLabel.Left - leftX - M(6));
-            row.NameLabel.Size = new Size(nameW, M(22));
-            row.NameLabel.Location = new Point(leftX, (height - M(22)) / 2);
+            row.StatusLabel.Bounds = layout.StatusBounds;
+            row.NameLabel.Bounds = layout.NameBounds;
         }
 
         /// <summary>高度变化统一入口：先按 Bottom 锚定算 Top，再改尺寸与分区布局。</summary>
@@ -2148,12 +2240,12 @@ namespace InspectionWidget
                 return false;
             if (_deviceRows.Count != display.Items.Count)
                 return false;
-            int expectedHeight = M(PanelLayout.SchemeBDeviceRowHeight);
             for (int i = 0; i < _deviceRows.Count; i++)
             {
                 DeviceRowWidget row = _deviceRows[i];
                 if (row == null || row.Panel == null || row.Panel.IsDisposed)
                     return false;
+                int expectedHeight = ComputeDeviceRowLayout(ContentWidthNow, row.ShowUnmark).RowHeight;
                 if (row.Panel.Height != expectedHeight)
                     return false;
                 if (!object.ReferenceEquals(row.StatusLabel.Font, Font11)
@@ -2292,6 +2384,7 @@ namespace InspectionWidget
                 Text = "恢复未点",
                 Font = Font11,
                 FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
                 BackColor = PanelBackColor,
                 ForeColor = SecondaryTextColor,
                 Visible = item.Visited,
@@ -2306,6 +2399,7 @@ namespace InspectionWidget
             {
                 Device = device,
                 Visited = item.Visited,
+                ShowUnmark = item.Visited,
                 Panel = rowPanel,
                 NameLabel = nameLabel,
                 StatusLabel = statusLabel,
@@ -3709,7 +3803,8 @@ namespace InspectionWidget
                     row.StatusLabel.ForeColor = WeakTextColor;
                 }
 
-                row.UnmarkButton.Visible = row.Visited && !isWaitingTarget && !isCapturingTarget;
+                row.ShowUnmark = row.Visited && !isWaitingTarget && !isCapturingTarget;
+                row.UnmarkButton.Visible = row.ShowUnmark;
                 row.StatusLabel.Font = Font11;
                 row.UnmarkButton.Font = Font11;
                 row.Panel.Enabled = ScreenshotAvailable;

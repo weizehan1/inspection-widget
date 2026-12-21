@@ -51,6 +51,51 @@ namespace InspectionWidget
         public static readonly Color BorderColor = Color.FromArgb(0xDC, 0xD9, 0xD0);
         public static readonly Color BorderSoftColor = Color.FromArgb(0xE7, 0xE4, 0xDC);
 
+        public sealed class UiFontSet
+        {
+            public readonly Font Body;
+            public readonly Font BodyBold;
+            public readonly Font Small;
+            public readonly Font SmallBold;
+            public readonly Font Subtitle;
+            public readonly Font PanelTitle;
+            public readonly Font Title;
+            public readonly Font MonoCounter;
+
+            public UiFontSet(double scale)
+            {
+                Body = CreateFont(13f * (float)scale, FontStyle.Regular);
+                BodyBold = CreateFont(13f * (float)scale, FontStyle.Bold);
+                Small = CreateFont(11f * (float)scale, FontStyle.Regular);
+                SmallBold = CreateFont(11f * (float)scale, FontStyle.Bold);
+                Subtitle = CreateFont(12f * (float)scale, FontStyle.Regular);
+                PanelTitle = CreateFont(15f * (float)scale, FontStyle.Bold);
+                Title = CreateFont(20f * (float)scale, FontStyle.Bold);
+                MonoCounter = CreateMonoFont(18f * (float)scale, FontStyle.Bold);
+            }
+        }
+
+        private static readonly Dictionary<double, UiFontSet> ScopedFontCache =
+            new Dictionary<double, UiFontSet>();
+
+        /// <summary>窗口级线程安全字体集（按缩放因子缓存，不改动全局静态状态）。</summary>
+        public static UiFontSet GetFonts(double scale)
+        {
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale))
+                scale = 1.0;
+            double key = Math.Round(scale, 4);
+            lock (FontGate)
+            {
+                UiFontSet set;
+                if (!ScopedFontCache.TryGetValue(key, out set))
+                {
+                    set = new UiFontSet(key);
+                    ScopedFontCache[key] = set;
+                }
+                return set;
+            }
+        }
+
         private sealed class FontSet
         {
             public readonly Font Body;
@@ -481,7 +526,8 @@ namespace InspectionWidget
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
                 Margin = new Padding(0, 0, 8, 0),
-                UseVisualStyleBackColor = false
+                UseVisualStyleBackColor = false,
+                UseCompatibleTextRendering = false
             };
         }
 

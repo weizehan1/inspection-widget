@@ -1494,6 +1494,8 @@ namespace InspectionWidget
             RefreshFolderPreview();
         }
 
+        private bool _rootStatusVisible;
+
         private void RefreshRootStatus()
         {
             bool visible;
@@ -1514,11 +1516,12 @@ namespace InspectionWidget
                 _rootStatusLabel.Text = string.Empty;
                 visible = false;
             }
+            bool stateChanged = _rootStatusVisible != visible;
+            _rootStatusVisible = visible;
             if (_rootStatusLabel.Visible != visible)
-            {
                 _rootStatusLabel.Visible = visible;
+            if (stateChanged)
                 InvalidatePageLayout(_groupPanels[GroupStorage]);
-            }
             if (_feedbackToolTip != null && _rootPathTextBox != null)
                 _feedbackToolTip.SetToolTip(_rootPathTextBox, _rootPathTextBox.Text);
         }

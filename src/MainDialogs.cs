@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Windows.Forms;
+using InspectionWidget.Presentation.Layout;
 
 namespace InspectionWidget
 {
@@ -65,9 +66,11 @@ namespace InspectionWidget
             var buttons = new FlowLayoutPanel
             {
                 Dock = DockStyle.Bottom,
-                Height = 56,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 56),
                 FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = false,
+                WrapContents = true,
                 BackColor = UiTheme.CardBackColor,
                 Padding = new Padding(14, 11, 14, 11)
             };
@@ -80,6 +83,15 @@ namespace InspectionWidget
                 }
             };
             return buttons;
+        }
+
+        public static void FitButton(Button button, double scaleFactor)
+        {
+            if (button == null) return;
+            var metrics = WindowMetrics.FromScale(scaleFactor);
+            Size sz = TextMetrics.ApplyButtonMetrics(button, metrics, false);
+            button.Size = sz;
+            button.MinimumSize = sz;
         }
     }
 
@@ -106,18 +118,18 @@ namespace InspectionWidget
             var buttons = DialogCardHelper.CreateButtonDock();
 
             var keep = UiTheme.SecondaryButton("保留原件");
-            keep.Width = 92;
             keep.Margin = new Padding(0);
             keep.DialogResult = DialogResult.Cancel;
+            DialogCardHelper.FitButton(keep, 1.0);
             var backupReset = UiTheme.SecondaryButton("备份并重置");
             backupReset.ForeColor = UiTheme.ErrorColor;
-            backupReset.Width = 108;
             backupReset.Margin = new Padding(0, 0, 8, 0);
             backupReset.DialogResult = DialogResult.Yes;
+            DialogCardHelper.FitButton(backupReset, 1.0);
             var retry = UiTheme.PrimaryButton("重试读取");
-            retry.Width = 96;
             retry.Margin = new Padding(0, 0, 8, 0);
             retry.DialogResult = DialogResult.Retry;
+            DialogCardHelper.FitButton(retry, 1.0);
             buttons.Controls.Add(keep);
             buttons.Controls.Add(backupReset);
             buttons.Controls.Add(retry);
@@ -149,13 +161,13 @@ namespace InspectionWidget
             var buttons = DialogCardHelper.CreateButtonDock();
 
             var confirm = UiTheme.DangerButton("确定重置");
-            confirm.Width = 104;
             confirm.Margin = new Padding(0);
             confirm.DialogResult = DialogResult.Yes;
+            DialogCardHelper.FitButton(confirm, 1.0);
             var cancel = UiTheme.SecondaryButton("取消");
-            cancel.Width = 84;
             cancel.Margin = new Padding(0, 0, 8, 0);
             cancel.DialogResult = DialogResult.No;
+            DialogCardHelper.FitButton(cancel, 1.0);
             buttons.Controls.Add(confirm);
             buttons.Controls.Add(cancel);
             Controls.Add(content);
@@ -207,13 +219,13 @@ namespace InspectionWidget
             var buttons = DialogCardHelper.CreateButtonDock();
 
             var open = UiTheme.PrimaryButton("打开文件夹");
-            open.Width = 116;
             open.Margin = new Padding(0);
             open.DialogResult = DialogResult.Yes;
+            DialogCardHelper.FitButton(open, 1.0);
             var later = UiTheme.SecondaryButton("稍后");
-            later.Width = 84;
             later.Margin = new Padding(0, 0, 8, 0);
             later.DialogResult = DialogResult.No;
+            DialogCardHelper.FitButton(later, 1.0);
             buttons.Controls.Add(open);
             buttons.Controls.Add(later);
             Controls.Add(content);
