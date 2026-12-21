@@ -45,6 +45,7 @@ namespace InspectionWidget.Tests
             LayoutMetricsTests.RunAll();
             SettingsPerformanceTests.RunAll();
             CaptureTransactionTests.RunAll();
+            EnterpriseWorkflowTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)

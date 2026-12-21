@@ -8,6 +8,8 @@ using System.Windows.Forms;
 using InspectionWidget.Capture;
 using InspectionWidget.Config;
 using InspectionWidget.Planning;
+using InspectionWidget.Presentation.Controls;
+using InspectionWidget.Presentation.Layout;
 using InspectionWidget.Storage;
 using StorageSaveResult = InspectionWidget.Storage.SaveResult;
 
@@ -15,7 +17,7 @@ namespace InspectionWidget.Tests
 {
     public static class MainFormUiTests
     {
-        public const int CaseCount = 13;
+        public const int CaseCount = 17;
 
         private sealed class StepClock : IClock
         {
@@ -805,6 +807,95 @@ namespace InspectionWidget.Tests
                     Assert.Equal(PanelState.Idle, sm.State);
                     Assert.Equal(stopsBefore + 1, env.Hooks.StopCallCount);
                     Assert.Null(Field(env.Form, "_waitingPlanToken"));
+                }
+            });
+
+            TestRunner.Run("UI-Main：计划卡片双按钮与恢复键在 100%/150%/200% DPI 均零裁切", () =>
+            {
+                double[] dpis = { 1.0, 1.5, 2.0 };
+                for (int i = 0; i < dpis.Length; i++)
+                {
+                    AppConfig cfg = MainEnv.BuildDefaultConfig();
+                    cfg.PlanModeEnabled = true;
+                    cfg.HideVisitedDevices = true;
+                    using (var env = new MainEnv(cfg, "{bad json"))
+                    {
+                        env.SystemDpi = dpis[i];
+                        env.Form.Show();
+                        Application.DoEvents();
+                        Invoke(env.Form, "ApplyScaleAndRebuild", true, true);
+                        Application.DoEvents();
+
+                        var showBtn = (Button)Field(env.Form, "_showVisitedButton");
+                        var resetBtn = (Button)Field(env.Form, "_resetRoundButton");
+                        var recBtn = (Button)Field(env.Form, "_planRecoveryButton");
+                        var toggleBtn = (CheckBox)Field(env.Form, "_planToggleButton");
+                        var metrics = WindowMetrics.FromDpi(dpis[i] * 96.0, 100);
+                        string reason;
+
+                        Assert.True(showBtn.Height >= metrics.CompactButtonHeight, "查看已点过高度不足");
+                        Assert.True(resetBtn.Height >= metrics.CompactButtonHeight, "重置本轮高度不足");
+                        Assert.True(recBtn.Height >= metrics.CompactButtonHeight, "恢复进度高度不足");
+                        Assert.True(TextMetrics.CheckNoClip("查看已点过", showBtn.Font, showBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("只看未点过", showBtn.Font, showBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("重置本轮", resetBtn.Font, resetBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("恢复进度", recBtn.Font, recBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("已开启", toggleBtn.Font, toggleBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                    }
+                }
+            });
+
+            TestRunner.Run("UI-Main：8 秒即时回看条支持隐私模式隐藏缩略图且收起释放", () =>
+            {
+                using (var env = new MainEnv())
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    var strip = (ReviewStrip)Field(env.Form, "_reviewStrip");
+                    Assert.NotNull(strip);
+                    strip.ShowCapture("核心A", "dummy.png", false, new Bitmap(32, 32));
+                    Assert.True(strip.Visible);
+                    env.Form.PrivacyMode = true;
+                    Assert.True(strip.PrivacyMode);
+                    strip.Dismiss();
+                    Assert.False(strip.Visible);
+                }
+            });
+
+            TestRunner.Run("UI-Main：面板焦点 Ctrl+Z 触发最近设备重截且提示原图保留", () =>
+            {
+                using (var env = new MainEnv())
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    FieldInfo lastDev = typeof(MainForm).GetField("_lastSavedDevice", BindingFlags.Instance | BindingFlags.NonPublic);
+                    lastDev.SetValue(env.Form, "核心A");
+                    var msg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Z };
+                    MethodInfo cmd = typeof(MainForm).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                    bool handled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
+                    Assert.True(handled);
+                    var sm = (PanelStateMachine)Field(env.Form, "_stateMachine");
+                    Assert.Equal(PanelState.Waiting, sm.State);
+                    Assert.Equal("核心A", sm.CurrentDevice);
+                    Invoke(env.Form, "CancelWaitingIfActive");
+                }
+            });
+
+            TestRunner.Run("UI-Main：主窗未 Show 前调用 LayoutPlanCardInner 仍按业务状态定位恢复键", () =>
+            {
+                AppConfig cfg = MainEnv.BuildDefaultConfig();
+                cfg.PlanModeEnabled = true;
+                cfg.HideVisitedDevices = true;
+                using (var env = new MainEnv(cfg, "{corrupt"))
+                {
+                    // 刻意不调用 Form.Show()，模拟父容器未显示场景
+                    Assert.False(env.Form.Visible);
+                    Invoke(env.Form, "RebuildPlanCard");
+                    Invoke(env.Form, "LayoutPlanCardInner", 324);
+                    var recBtn = (Button)Field(env.Form, "_planRecoveryButton");
+                    var showBtn = (Button)Field(env.Form, "_showVisitedButton");
+                    Assert.True(recBtn.Width >= 72 && recBtn.Height >= 28, "未显示父窗时恢复键尺寸仍须正确：" + recBtn.Size);
+                    Assert.True(showBtn.Width >= 82 && showBtn.Height >= 28, "未显示父窗时查看已点过尺寸仍须正确：" + showBtn.Size);
                 }
             });
         }

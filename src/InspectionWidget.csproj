@@ -69,6 +69,7 @@
     <Compile Include="Presentation\Controls\*.cs" />
     <Compile Include="Presentation\Layout\*.cs" />
     <Compile Include="Presentation\Settings\*.cs" />
+    <Compile Include="Presentation\Visual\*.cs" />
     <Compile Include="Properties\*.cs" />
     <Compile Include="Storage\*.cs" />
   </ItemGroup>

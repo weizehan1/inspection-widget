@@ -13,6 +13,7 @@ using InspectionWidget.Native;
 using InspectionWidget.Planning;
 using InspectionWidget.Presentation.Controls;
 using InspectionWidget.Presentation.Layout;
+using InspectionWidget.Presentation.Visual;
 using IClock = InspectionWidget.Storage.IClock;
 using InspectionFolderNavigator = InspectionWidget.Storage.InspectionFolderNavigator;
 using ScreenshotSaver = InspectionWidget.Storage.ScreenshotSaver;
@@ -160,6 +161,8 @@ namespace InspectionWidget
         private ToolTip _rootToolTip;
         private ReviewStrip _reviewStrip;
         private readonly ThumbnailCache _thumbCache = new ThumbnailCache();
+        private readonly AnimationScheduler _animations = new AnimationScheduler();
+        private double _animatedPlanRatio;
         private string _lastSavedDevice;
         private string _lastSavedPath;
         private bool _privacyMode;
@@ -501,6 +504,7 @@ namespace InspectionWidget
                     _reviewStrip = null;
                 }
                 _thumbCache.Dispose();
+                _animations.Dispose();
                 if (_titleToolTip != null) _titleToolTip.Dispose();
                 if (_deviceToolTip != null) _deviceToolTip.Dispose();
                 if (_deviceRowToolTip != null) _deviceRowToolTip.Dispose();
@@ -1021,9 +1025,9 @@ namespace InspectionWidget
                 UiTheme.FillRoundedPill(e.Graphics, UiTheme.TrackBackColor, new Rectangle(0, 0, tw, th));
                 int total = _session.Plan.TotalCount;
                 int visited = _session.Plan.VisitedCount;
-                if (total > 0 && visited > 0)
+                if (total > 0 && _animatedPlanRatio > 0.001)
                 {
-                    int fillW = (int)Math.Round(tw * (Math.Min(visited, total) / (double)total));
+                    int fillW = (int)Math.Round(tw * Math.Min(1.0, _animatedPlanRatio));
                     if (fillW < th) fillW = Math.Min(tw, th);
                     Color fillColor = visited >= total ? SuccessColor : AccentColor;
                     UiTheme.FillRoundedPill(e.Graphics, fillColor, new Rectangle(0, 0, fillW, th));
@@ -2188,6 +2192,19 @@ namespace InspectionWidget
             _planCountLabel.Text = visited + " / " + total;
             _planCountLabel.ForeColor = complete ? SuccessColor : AccentColor;
             _planFillPanel.BackColor = complete ? SuccessColor : AccentColor;
+            double targetRatio = total > 0 ? Math.Min(1.0, Math.Max(0.0, visited / (double)total)) : 0.0;
+            _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_config != null && _config.ReduceMotion);
+            _animations.Animate(
+                "plan-progress",
+                _animatedPlanRatio,
+                targetRatio,
+                AnimationScheduler.ProgressMs,
+                delegate(double value)
+                {
+                    _animatedPlanRatio = value;
+                    if (_planTrackPanel != null && !_planTrackPanel.IsDisposed)
+                        _planTrackPanel.Invalidate();
+                });
             _planTrackPanel.Invalidate();
             _planCardPanel.Invalidate();
 

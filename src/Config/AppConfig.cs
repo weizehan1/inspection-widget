@@ -11,10 +11,27 @@ namespace InspectionWidget.Config
         BitBltOnly
     }
 
+    /// <summary>设备级可选稳定引用（关联网址与凭据 ID，绝不复制密钥）。</summary>
+    [DataContract]
+    public sealed class DeviceBindingEntry
+    {
+        [DataMember]
+        public string DeviceName { get; set; }
+
+        [DataMember]
+        public string LinkedQuickLinkId { get; set; }
+
+        [DataMember]
+        public string LinkedCredentialId { get; set; }
+    }
+
     /// <summary>一条凭据：名称 + DPAPI 密文（Base64）。明文永不落盘。</summary>
     [DataContract]
     public sealed class CredentialEntry
     {
+        [DataMember(EmitDefaultValue = false)]
+        public string Id { get; set; }
+
         [DataMember]
         public string Title { get; set; }
 
@@ -33,6 +50,9 @@ namespace InspectionWidget.Config
     [DataContract]
     public sealed class QuickLinkEntry
     {
+        [DataMember(EmitDefaultValue = false)]
+        public string Id { get; set; }
+
         [DataMember]
         public string Title { get; set; }
 
@@ -120,6 +140,14 @@ namespace InspectionWidget.Config
         [DataMember]
         public bool HideVisitedDevices { get; set; }
 
+        /// <summary>减少动效开关（v2.0.0），默认 false；系统开启减少动画或高对比度时自动降级。</summary>
+        [DataMember(EmitDefaultValue = false)]
+        public bool ReduceMotion { get; set; }
+
+        /// <summary>设备级关联引用（v2.0.0，可选）：关联快捷链接 ID 与凭据 ID，不复制密钥。</summary>
+        [DataMember(EmitDefaultValue = false)]
+        public List<DeviceBindingEntry> DeviceBindings { get; set; }
+
         public AppConfig()
         {
             AutoClearClipboard = true;
@@ -129,6 +157,7 @@ namespace InspectionWidget.Config
             Devices = new List<string>();
             Credentials = new List<CredentialEntry>();
             QuickLinks = new List<QuickLinkEntry>();
+            DeviceBindings = new List<DeviceBindingEntry>();
             HideVisitedDevices = true;
         }
 
@@ -149,8 +178,10 @@ namespace InspectionWidget.Config
             Devices = new List<string>();
             Credentials = new List<CredentialEntry>();
             QuickLinks = new List<QuickLinkEntry>();
+            DeviceBindings = new List<DeviceBindingEntry>();
             PlanModeEnabled = false;
             HideVisitedDevices = true;
+            ReduceMotion = false;
         }
 
         /// <summary>默认配置：两条示例设备，其余按约定默认值。</summary>

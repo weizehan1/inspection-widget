@@ -16,7 +16,7 @@ namespace InspectionWidget.Tests
     /// </summary>
     public static class SettingsUiTests
     {
-        public const int CaseCount = 19;
+        public const int CaseCount = 21;
 
         public static void RunAll()
         {
@@ -536,8 +536,8 @@ namespace InspectionWidget.Tests
                     env.Invoke(env.Form, "OnNavClicked", 4);
                     Application.DoEvents();
                     var transferPage = ((Panel[])env.Field(env.Form, "_groupPanels"))[4];
-                    Assert.True(FindLabelWithText(transferPage, "巡检助手 v1.2.2"),
-                        "关于卡片应显示巡检助手 v1.2.2");
+                    Assert.True(FindLabelWithText(transferPage, "巡检助手 v2.0.0"),
+                        "关于卡片应显示巡检助手 v2.0.0");
 
                     ConfigImportDocument doc;
                     string err;
@@ -553,6 +553,50 @@ namespace InspectionWidget.Tests
                     }
                 }
             });
+
+            TestRunner.Run("UI：存储与显示页按需懒加载且扁平化零嵌套 TableLayoutPanel", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    // 打开设置窗时 StoragePage 尚未构造
+                    Assert.Null(env.Field(env.Form, "_storagePage"));
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var storagePage = (Control)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage);
+                    AssertNoTableLayoutRecursive(storagePage);
+
+                    var changeBtn = (Button)env.Field(storagePage, "ChangeRootButton");
+                    var selectBtn = (Button)env.Field(storagePage, "UsbSelectButton");
+                    var clearBtn = (Button)env.Field(storagePage, "UsbClearButton");
+                    Assert.True(changeBtn.Height >= 32, "更改按钮最小高 >= 32");
+                    Assert.True(selectBtn.Height >= 32, "选择按钮最小高 >= 32");
+                    Assert.True(clearBtn.Height >= 32, "清除按钮最小高 >= 32");
+                    AssertBottomButtonsVisible(env);
+                }
+            });
+
+            TestRunner.Run("UI：离开设备页无未提交改动时不重复校验，切页顺滑", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    var editor = (DeviceEditorControl)env.Field(env.Form, "_deviceEditor");
+                    Assert.False(editor.NeedsCommit, "初始状态无未提交编辑");
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var panels = (Panel[])env.Field(env.Form, "_groupPanels");
+                    Assert.True(panels[3].Visible);
+                    Assert.False(panels[0].Visible);
+                }
+            });
+        }
+
+        private static void AssertNoTableLayoutRecursive(Control root)
+        {
+            if (root == null) return;
+            Assert.False(root is TableLayoutPanel, "扁平 StoragePage 不应包含嵌套 TableLayoutPanel");
+            for (int i = 0; i < root.Controls.Count; i++)
+                AssertNoTableLayoutRecursive(root.Controls[i]);
         }
 
         private static bool FindLabelWithText(Control root, string text)
