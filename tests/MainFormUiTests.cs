@@ -1076,16 +1076,21 @@ namespace InspectionWidget.Tests
 
                         Assert.True(dlg is ISelfScaledLayout, "DailyZipPreviewDialog 必须实现 ISelfScaledLayout 防止重复缩放！");
                         UiTheme.ScaleLayout(dlg, 2.0);
+                        // 在 Show() 前校验（避免受 CI 1024x768 虚拟桌面 WM_GETMINMAXINFO 钳制影响）
+                        Assert.Equal(beforeClient.Width, dlg.ClientSize.Width);
+                        Assert.Equal(beforeClient.Height, dlg.ClientSize.Height);
+                        Assert.Equal(beforeBrowse.Width, browseBtn.Width);
+                        Assert.Equal(beforeBrowse.Height, browseBtn.Height);
+
                         dlg.Show();
                         Application.DoEvents();
 
-                        Assert.Equal(beforeClient.Width, dlg.ClientSize.Width);
-                        Assert.Equal(beforeClient.Height, dlg.ClientSize.Height);
                         Assert.Equal(beforeBrowse.Width, browseBtn.Width);
                         Assert.Equal(beforeBrowse.Height, browseBtn.Height);
                         Assert.False(browseBtn.Bounds.IntersectsWith(detailsBox.Bounds), "200% DPI 下浏览按钮绝不得与明细框重叠！");
                         Assert.False(browseBtn.Bounds.IntersectsWith(pathBox.Bounds), "200% DPI 下浏览按钮绝不得与路径框重叠！");
                         Assert.True(browseBtn.Bottom < detailsBox.Top, "200% DPI 下浏览按钮下沿必须严小于明细框顶沿！");
+                        Assert.True(browseBtn.Right <= detailsBox.Right, "200% DPI 下浏览按钮右沿不得超出明细框右沿！");
                     }
                 }
                 finally

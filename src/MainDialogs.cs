@@ -438,8 +438,6 @@ namespace InspectionWidget
 
             _summaryLabel = new Label
             {
-                Location = new Point(pad, S(12)),
-                Size = new Size(cardInnerW, S(40)),
                 Font = UiTheme.BodyBoldFont,
                 ForeColor = UiTheme.EffectivePrimaryText,
                 BackColor = UiTheme.EffectiveCardBack
@@ -448,17 +446,13 @@ namespace InspectionWidget
             var outCaption = new Label
             {
                 Text = "输出 ZIP 路径（禁止保存到截图源目录内）：",
-                Location = new Point(pad, _summaryLabel.Bottom + S(6)),
                 Font = UiTheme.SmallFont,
                 ForeColor = UiTheme.EffectiveSecondaryText,
                 BackColor = UiTheme.EffectiveCardBack
             };
-            outCaption.Size = new Size(cardInnerW, System.Math.Max(S(20), outCaption.GetPreferredSize(new Size(cardInnerW, 0)).Height));
 
-            int pathRowTop = outCaption.Bottom + S(4);
             _browseButton = UiTheme.SecondaryButton("浏览…");
             DialogCardHelper.FitButton(_browseButton, _scaleFactor);
-            _browseButton.Location = new Point(pad + cardInnerW - _browseButton.Width, pathRowTop);
             _browseButton.Click += delegate
             {
                 using (var sfd = new SaveFileDialog())
@@ -476,34 +470,54 @@ namespace InspectionWidget
                 Font = UiTheme.SmallFont,
                 AccessibleName = "输出 ZIP 路径"
             };
-            int pathBoxH = _outputPathBox.PreferredHeight;
-            int pathBoxY = pathRowTop + System.Math.Max(0, (_browseButton.Height - pathBoxH) / 2);
-            _outputPathBox.Location = new Point(pad, pathBoxY);
-            _outputPathBox.Width = System.Math.Max(S(120), _browseButton.Left - pad - gap);
-
-            int pathRowBottom = System.Math.Max(_browseButton.Bottom, _outputPathBox.Bottom);
 
             var listCaption = new Label
             {
                 Text = "纳入与排除明细：",
-                Location = new Point(pad, pathRowBottom + S(10)),
                 Font = UiTheme.SmallFont,
                 ForeColor = UiTheme.EffectiveSecondaryText,
                 BackColor = UiTheme.EffectiveCardBack
             };
-            listCaption.Size = new Size(cardInnerW, System.Math.Max(S(20), listCaption.GetPreferredSize(new Size(cardInnerW, 0)).Height));
 
             _detailsBox = new TextBox
             {
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                Location = new Point(pad, listCaption.Bottom + S(4)),
-                Size = new Size(cardInnerW, S(186)),
                 Font = UiTheme.SmallFont,
                 BackColor = UiTheme.EffectivePageBack,
                 ForeColor = UiTheme.EffectivePrimaryText,
                 AccessibleName = "打包明细清单"
+            };
+
+            System.Action<int> layoutCard = delegate(int innerW)
+            {
+                int w = System.Math.Max(S(200), innerW);
+                _summaryLabel.Location = new Point(pad, S(12));
+                _summaryLabel.Size = new Size(w, S(40));
+
+                outCaption.Location = new Point(pad, _summaryLabel.Bottom + S(6));
+                outCaption.Size = new Size(w, System.Math.Max(S(20), outCaption.GetPreferredSize(new Size(w, 0)).Height));
+
+                int pathRowTop = outCaption.Bottom + S(4);
+                _browseButton.Location = new Point(pad + w - _browseButton.Width, pathRowTop);
+
+                int pathBoxH = _outputPathBox.PreferredHeight;
+                int pathBoxY = pathRowTop + System.Math.Max(0, (_browseButton.Height - pathBoxH) / 2);
+                _outputPathBox.Location = new Point(pad, pathBoxY);
+                _outputPathBox.Width = System.Math.Max(S(100), _browseButton.Left - pad - gap);
+
+                int pathRowBottom = System.Math.Max(_browseButton.Bottom, _outputPathBox.Bottom);
+                listCaption.Location = new Point(pad, pathRowBottom + S(10));
+                listCaption.Size = new Size(w, System.Math.Max(S(20), listCaption.GetPreferredSize(new Size(w, 0)).Height));
+
+                _detailsBox.Location = new Point(pad, listCaption.Bottom + S(4));
+                _detailsBox.Size = new Size(w, S(186));
+            };
+            layoutCard(cardInnerW);
+            card.SizeChanged += delegate
+            {
+                layoutCard(card.ClientSize.Width - pad * 2);
             };
 
             card.Controls.Add(_summaryLabel);
