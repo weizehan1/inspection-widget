@@ -339,13 +339,13 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnCredentialHeaderClicked", null, EventArgs.Empty);
                     Application.DoEvents();
                     Assert.True(env.Hooks.UpdateBoundsCallCount > beforeUpdates);
-                    Assert.True(env.Form.Bounds.Height != heightExpanded);
                     Assert.Equal(env.Form.Bounds, env.Hooks.CurrentSelfBounds);
 
                     int beforePlanUpdates = env.Hooks.UpdateBoundsCallCount;
                     Invoke(env.Form, "OnPlanToggleClicked", null, EventArgs.Empty);
                     Application.DoEvents();
                     Assert.True(env.Hooks.UpdateBoundsCallCount > beforePlanUpdates);
+                    Assert.True(env.Form.Bounds.Height < heightExpanded, "折叠凭据与关闭计划后窗口高度应减小：" + env.Form.Bounds.Height + " vs " + heightExpanded);
                     Assert.Equal(env.Form.Bounds, env.Hooks.CurrentSelfBounds);
                 }
             });
@@ -871,7 +871,7 @@ namespace InspectionWidget.Tests
                     FieldInfo lastDev = typeof(MainForm).GetField("_lastSavedDevice", BindingFlags.Instance | BindingFlags.NonPublic);
                     lastDev.SetValue(env.Form, "核心A");
                     FieldInfo lastDate = typeof(MainForm).GetField("_lastSavedDate", BindingFlags.Instance | BindingFlags.NonPublic);
-                    lastDate.SetValue(env.Form, DateTime.Today);
+                    lastDate.SetValue(env.Form, env.Clock.Now.Date);
                     var msg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Z };
                     MethodInfo cmd = typeof(MainForm).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
                     bool handled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
@@ -882,7 +882,7 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "CancelWaitingIfActive");
 
                     // 跨日必须失效
-                    lastDate.SetValue(env.Form, DateTime.Today.AddDays(-1));
+                    lastDate.SetValue(env.Form, env.Clock.Now.Date.AddDays(-1));
                     bool staleHandled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
                     Assert.False(staleHandled, "跨日后 Ctrl+Z 应失效");
                 }

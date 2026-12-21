@@ -610,8 +610,8 @@ namespace InspectionWidget.Tests
                     Assert.True(credCombo.Items.Count >= 2);
                     Assert.True(clearBtn.Height >= 32);
 
-                    linkCombo.SelectedIndex = 1;
-                    credCombo.SelectedIndex = 1;
+                    linkCombo.SelectedIndex = linkCombo.Items.Count - 1;
+                    credCombo.SelectedIndex = credCombo.Items.Count - 1;
                     Application.DoEvents();
                     Assert.Equal(1, draft.DeviceBindings.Count);
                     Assert.Equal("ql-ui-1", draft.DeviceBindings[0].LinkedQuickLinkId);

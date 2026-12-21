@@ -2804,12 +2804,12 @@ namespace InspectionWidget
             if (!ShouldShowFocusTaskCard() || _focusCardPanel == null)
                 return 0;
             WindowMetrics metrics = CurrentMetrics;
-            int y = M(8);
-            y += M(18) + M(4);
-            y += M(24) + M(2);
-            y += M(16) + M(6);
+            int y = M(6);
+            y += M(16) + M(2);
+            y += M(22) + M(2);
+            y += M(15) + M(4);
             if (_focusWarningLabel != null && _focusWarningLabel.Visible)
-                y += M(16) + M(4);
+                y += M(15) + M(3);
             int bindingBtnH = Math.Max(metrics.CompactButtonHeight, M(28));
             int innerW = Math.Max(M(120), cardWidth - M(24));
             int gap = M(6);
@@ -2817,12 +2817,12 @@ namespace InspectionWidget
             int wCopy = TextMetrics.MeasureButtonSize("复制凭据", Font11, metrics, true, 1, M(14), 0).Width;
             int wPaste = TextMetrics.MeasureButtonSize("粘贴凭据", Font11, metrics, true, 1, M(14), 0).Width;
             bool wrapBindings = (wLink + wCopy + wPaste + gap * 2) > innerW;
-            y += wrapBindings ? (bindingBtnH * 2 + gap) : bindingBtnH;
-            y += M(6);
-            int ctaH = Math.Max(metrics.StandardButtonHeight, M(34));
-            y += ctaH + M(6);
+            y += wrapBindings ? (bindingBtnH * 2 + M(4)) : bindingBtnH;
+            y += M(4);
+            int ctaH = Math.Max(metrics.StandardButtonHeight, M(32));
+            y += ctaH + M(4);
             int navH = Math.Max(metrics.CompactButtonHeight, M(28));
-            y += navH + M(8);
+            y += navH + M(6);
             return y;
         }
 
@@ -2835,7 +2835,7 @@ namespace InspectionWidget
             int padR = M(12);
             int innerW = Math.Max(M(120), cardWidth - padL - padR);
             int gap = M(6);
-            int y = M(8);
+            int y = M(6);
 
             _focusTitleLabel.Font = Font11;
             _focusBadgeLabel.Font = Font11;
@@ -2852,17 +2852,17 @@ namespace InspectionWidget
 
             _focusTitleLabel.Location = new Point(padL, y);
             _focusBadgeLabel.Location = new Point(Math.Max(padL + M(54), cardWidth - padR - _focusBadgeLabel.PreferredWidth), y);
-            y += M(18) + M(4);
+            y += M(16) + M(2);
 
-            _focusDeviceLabel.Bounds = new Rectangle(padL, y, innerW, M(24));
-            y += M(24) + M(2);
-            _focusNextLabel.Bounds = new Rectangle(padL, y, innerW, M(16));
-            y += M(16) + M(6);
+            _focusDeviceLabel.Bounds = new Rectangle(padL, y, innerW, M(22));
+            y += M(22) + M(2);
+            _focusNextLabel.Bounds = new Rectangle(padL, y, innerW, M(15));
+            y += M(15) + M(4);
 
             if (_focusWarningLabel.Visible)
             {
-                _focusWarningLabel.Bounds = new Rectangle(padL, y, innerW, M(16));
-                y += M(16) + M(4);
+                _focusWarningLabel.Bounds = new Rectangle(padL, y, innerW, M(15));
+                y += M(15) + M(3);
             }
 
             int bindingBtnH = Math.Max(metrics.CompactButtonHeight, M(28));
@@ -2874,21 +2874,21 @@ namespace InspectionWidget
                 _focusLinkButton.Bounds = new Rectangle(padL, y, wLink, bindingBtnH);
                 _focusCredCopyButton.Bounds = new Rectangle(_focusLinkButton.Right + gap, y, wCopy, bindingBtnH);
                 _focusCredPasteButton.Bounds = new Rectangle(_focusCredCopyButton.Right + gap, y, Math.Max(wPaste, cardWidth - padR - (_focusCredCopyButton.Right + gap)), bindingBtnH);
-                y += bindingBtnH + M(6);
+                y += bindingBtnH + M(4);
             }
             else
             {
                 int half = Math.Max(M(60), (innerW - gap) / 2);
                 _focusLinkButton.Bounds = new Rectangle(padL, y, innerW, bindingBtnH);
-                y += bindingBtnH + gap;
+                y += bindingBtnH + M(4);
                 _focusCredCopyButton.Bounds = new Rectangle(padL, y, half, bindingBtnH);
                 _focusCredPasteButton.Bounds = new Rectangle(padL + half + gap, y, innerW - half - gap, bindingBtnH);
-                y += bindingBtnH + M(6);
+                y += bindingBtnH + M(4);
             }
 
-            int ctaH = Math.Max(metrics.StandardButtonHeight, M(34));
+            int ctaH = Math.Max(metrics.StandardButtonHeight, M(32));
             _focusCaptureButton.Bounds = new Rectangle(padL, y, innerW, ctaH);
-            y += ctaH + M(6);
+            y += ctaH + M(4);
 
             int navH = Math.Max(metrics.CompactButtonHeight, M(28));
             int navW = Math.Max(M(48), (innerW - gap * 2) / 3);
@@ -5524,7 +5524,12 @@ namespace InspectionWidget
             worker.Start();
         }
 
-        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec = null)
+        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration)
+        {
+            OnSaveCompleted(result, image, request, completesCapture, saveGeneration, null);
+        }
+
+        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec)
         {
             if (_formClosing || IsDisposed)
             {
