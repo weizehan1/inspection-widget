@@ -59,7 +59,17 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="**\*.cs" Exclude="obj\**\*.cs;bin\**\*.cs" />
+    <Compile Include="*.cs" />
+    <Compile Include="Capture\*.cs" />
+    <Compile Include="Config\*.cs" />
+    <Compile Include="Credentials\*.cs" />
+    <Compile Include="Links\*.cs" />
+    <Compile Include="Native\*.cs" />
+    <Compile Include="Planning\*.cs" />
+    <Compile Include="Presentation\Layout\*.cs" />
+    <Compile Include="Presentation\Settings\*.cs" />
+    <Compile Include="Properties\*.cs" />
+    <Compile Include="Storage\*.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\app.manifest">

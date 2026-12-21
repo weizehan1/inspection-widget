@@ -232,6 +232,8 @@ namespace InspectionWidget
 
         private static void ScaleLayoutCore(Control control, double factor, bool isRoot)
         {
+            if (control is InspectionWidget.Presentation.Layout.ISelfScaledLayout)
+                return;
             if (isRoot)
             {
                 if (control is Form)

@@ -5,6 +5,11 @@ using InspectionWidget.Config;
 
 namespace InspectionWidget.Presentation.Layout
 {
+    /// <summary>标记控件自行管理 DPI/缩放布局，UiTheme.ScaleLayout 跳过递归以避免二次缩放。</summary>
+    public interface ISelfScaledLayout
+    {
+    }
+
     /// <summary>
     /// 统一逻辑度量与 DPI 缩放计算器（96 DPI 基准，AutoScaleMode.None 下唯一缩放源）。
     /// s = (窗口实际 DPI / 96) * (UiScale.Normalize(档位) / 100)。

@@ -24,6 +24,8 @@ namespace InspectionWidget
         private readonly Button _downButton;
         private bool _loading;
         private bool _cancellingEdit;
+        private bool _hasUncommittedChanges;
+        private int _editVersion;
         private string _editOldName;
 
         public event Action DraftChanged;
@@ -200,6 +202,23 @@ namespace InspectionWidget
         /// <summary>最近一次取消单元格编辑的实际结果，供 UI 测试和故障定位使用。</summary>
         public string LastCancelDiagnostic { get; private set; }
 
+        /// <summary>当前是否存在未提交编辑或自上次提交后修改过设备列表。</summary>
+        public bool NeedsCommit
+        {
+            get { return _hasUncommittedChanges || (_grid != null && _grid.IsCurrentCellInEditMode); }
+        }
+
+        /// <summary>单调递增编辑版本号，便于导航切页跳过无变化重复提交。</summary>
+        public int EditVersion
+        {
+            get { return _editVersion; }
+        }
+
+        public void MarkCommitted()
+        {
+            _hasUncommittedChanges = false;
+        }
+
         public bool CommitEdit(out string error)
         {
             error = null;
@@ -221,7 +240,10 @@ namespace InspectionWidget
                 error = "设备管理：第 " + row + " 行" + reason + "，请修正或按 Esc 取消。";
                 return false;
             }
-            return ValidateDraft(true, out error);
+            bool ok = ValidateDraft(true, out error);
+            if (ok)
+                _hasUncommittedChanges = false;
+            return ok;
         }
 
         /// <summary>
@@ -298,36 +320,34 @@ namespace InspectionWidget
             return !editing;
         }
 
-        /// <summary>提交前校验：草稿操作允许空行，真正保存时不允许。</summary>
+        /// <summary>O(n) 两遍校验：草稿操作允许空行，真正保存时不允许。</summary>
         public bool ValidateDraft(bool allowBlank, out string error)
         {
             error = null;
-            for (int i = 0; i < _draft.Devices.Count; i++)
+            int count = _draft.Devices.Count;
+            var names = new string[count];
+            for (int i = 0; i < count; i++)
+                names[i] = _draft.Devices[i] == null ? null : _draft.Devices[i].Name;
+
+            int errorIndex;
+            string validation = DeviceNameValidator.ValidateAllWithIndex(names, allowBlank, out errorIndex);
+            if (validation == null)
+                return true;
+
+            if (errorIndex >= 0 && errorIndex < count)
             {
-                string name = _draft.Devices[i] == null ? null : _draft.Devices[i].Name;
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    if (allowBlank)
-                        continue;
-                    error = "设备管理：第 " + (i + 1) + " 行设备名称不能为空，请填写或移除该行。";
-                    SelectRow(i);
-                    return false;
-                }
-                var others = new System.Collections.Generic.List<string>();
-                for (int j = 0; j < _draft.Devices.Count; j++)
-                {
-                    if (j != i)
-                        others.Add(_draft.Devices[j] == null ? null : _draft.Devices[j].Name);
-                }
-                string validation = DeviceNameValidator.Validate(name, others);
-                if (validation != null)
-                {
-                    error = "设备管理：第 " + (i + 1) + " 行「" + name + "」——" + validation;
-                    SelectRow(i);
-                    return false;
-                }
+                string badName = names[errorIndex];
+                if (string.IsNullOrWhiteSpace(badName))
+                    error = "设备管理：第 " + (errorIndex + 1) + " 行设备名称不能为空，请填写或移除该行。";
+                else
+                    error = "设备管理：第 " + (errorIndex + 1) + " 行「" + badName + "」——" + validation;
+                SelectRow(errorIndex);
             }
-            return true;
+            else
+            {
+                error = "设备管理：" + validation;
+            }
+            return false;
         }
 
         public void FocusFirstRow()
@@ -537,6 +557,8 @@ namespace InspectionWidget
 
         private void RaiseChanged()
         {
+            _hasUncommittedChanges = true;
+            _editVersion++;
             UpdateCountAndButtonsCore();
             Action handler = DraftChanged;
             if (handler != null) handler();

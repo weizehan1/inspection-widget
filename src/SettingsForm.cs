@@ -8,6 +8,8 @@ using InspectionWidget.Capture;
 using InspectionWidget.Config;
 using InspectionWidget.Credentials;
 using InspectionWidget.Native;
+using InspectionWidget.Presentation.Layout;
+using InspectionWidget.Presentation.Settings;
 
 namespace InspectionWidget
 {
@@ -68,6 +70,9 @@ namespace InspectionWidget
         private Label _linkCountLabel;
         private Label _linkEmptyLabel;
 
+        private bool _rootStatusVisible;
+        private StoragePage _storagePage;
+        private SettingsPresenter _presenter;
         private TextBox _rootPathTextBox;
         private Label _rootStatusLabel;
         private TextBox _usbRootPathTextBox;
@@ -447,11 +452,26 @@ namespace InspectionWidget
             };
             body.Controls.Add(_contentHost, 1, 0);
 
+            _presenter = new SettingsPresenter(_groupPanels.Length, delegate(int idx)
+            {
+                if (idx == GroupStorage && _storagePage == null)
+                {
+                    PopulateStoragePage(_groupPanels[GroupStorage]);
+                    SyncStorageControls();
+                    RefreshRootStatus();
+                    return true;
+                }
+                return true;
+            });
             _groupPanels[GroupDevices] = BuildDevicesPage();
+            _presenter.MarkPageBuilt(GroupDevices);
             _groupPanels[GroupCredentials] = BuildCredentialsPage();
+            _presenter.MarkPageBuilt(GroupCredentials);
             _groupPanels[GroupLinks] = BuildLinksPage();
-            _groupPanels[GroupStorage] = BuildStoragePage();
+            _presenter.MarkPageBuilt(GroupLinks);
+            _groupPanels[GroupStorage] = CreateLazyStorageHost();
             _groupPanels[GroupTransfer] = BuildTransferPage();
+            _presenter.MarkPageBuilt(GroupTransfer);
             for (int i = 0; i < _groupPanels.Length; i++)
                 _contentHost.Controls.Add(_groupPanels[i]);
 
@@ -904,312 +924,105 @@ namespace InspectionWidget
             return page;
         }
 
-        private Panel BuildStoragePage()
+        private Panel CreateLazyStorageHost()
         {
-            Panel page = NewPage("存储与显示", null);
-            var outer = PageLayout(page);
-            var settings = new BufferedTableLayoutPanel
+            var host = new BufferedPanel
             {
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Dock = DockStyle.Top,
-                ColumnCount = 2,
-                Margin = new Padding(0),
-                BackColor = UiTheme.CardBackColor
-            };
-            settings.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112f));
-            settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-
-            _rootPathTextBox = new TextBox
-            {
-                ReadOnly = true,
-                Anchor = AnchorStyles.Left | AnchorStyles.Right,
-                Font = UiTheme.BodyFont,
+                Dock = DockStyle.Fill,
+                Visible = false,
                 BackColor = UiTheme.PageBackColor,
-                Margin = new Padding(0, 0, 8, 0),
-                AccessibleName = "截图根目录"
+                AccessibleName = "存储与显示"
             };
-            var rootRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 2,
-                RowCount = 1,
-                Margin = new Padding(0),
-                BackColor = UiTheme.CardBackColor
-            };
-            rootRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            rootRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            rootRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            rootRow.Controls.Add(_rootPathTextBox, 0, 0);
-            var changeButton = UiTheme.SecondaryButton("更改…");
-            changeButton.Width = 76;
-            changeButton.Margin = new Padding(0);
-            changeButton.Click += delegate { ChangeRootPath(); };
-            rootRow.Controls.Add(changeButton, 1, 0);
-            AddSettingRow(settings, "截图根目录", rootRow);
+            _pageMetas[host] = new PageMeta();
+            return host;
+        }
 
-            _rootStatusLabel = new Label
-            {
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.SmallFont,
-                ForeColor = UiTheme.WeakTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Visible = false
-            };
-            AddSettingFullRow(settings, _rootStatusLabel);
+        private void EnsureStoragePageBuilt()
+        {
+            if (_presenter != null)
+                _presenter.EnsurePageBuilt(GroupStorage);
+            else if (_storagePage == null)
+                PopulateStoragePage(_groupPanels[GroupStorage]);
+        }
 
-            _usbRootPathTextBox = new TextBox
-            {
-                ReadOnly = true,
-                Anchor = AnchorStyles.Left | AnchorStyles.Right,
-                Font = UiTheme.BodyFont,
-                BackColor = UiTheme.PageBackColor,
-                Margin = new Padding(0, 0, 8, 0),
-                AccessibleName = "U盘联动目录"
-            };
-            NativeMethods.SetCueBanner(_usbRootPathTextBox, "未设置（如 D:\\巡检）");
-            var usbRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 3,
-                RowCount = 1,
-                Margin = new Padding(0),
-                BackColor = UiTheme.CardBackColor
-            };
-            usbRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            usbRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            usbRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            usbRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            usbRow.Controls.Add(_usbRootPathTextBox, 0, 0);
-            var usbSelectBtn = UiTheme.SecondaryButton("选择…");
-            usbSelectBtn.Width = 76;
-            usbSelectBtn.Margin = new Padding(0, 0, 6, 0);
-            usbSelectBtn.Click += delegate { ChangeUsbRootPath(); };
-            var usbClearBtn = UiTheme.SecondaryButton("清除");
-            usbClearBtn.Width = 60;
-            usbClearBtn.Margin = new Padding(0);
-            usbClearBtn.Click += delegate { ClearUsbRootPath(); };
-            usbRow.Controls.Add(usbSelectBtn, 1, 0);
-            usbRow.Controls.Add(usbClearBtn, 2, 0);
-            AddSettingRow(settings, "U盘目录", usbRow);
-
-            _folderPatternTextBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                Font = UiTheme.BodyFont,
-                AccessibleName = "日期文件夹名模式"
-            };
-            _folderPatternTextBox.TextChanged += delegate
+        private void PopulateStoragePage(Panel host)
+        {
+            if (_storagePage != null || host == null)
+                return;
+            var metrics = WindowMetrics.FromScale(_uiScaleFactor);
+            var page = new StoragePage(metrics, _feedbackToolTip);
+            page.ChangeRootRequested += ChangeRootPath;
+            page.ChangeUsbRootRequested += ChangeUsbRootPath;
+            page.ClearUsbRootRequested += ClearUsbRootPath;
+            page.FolderPatternEdited += delegate(string text)
             {
                 if (_loading) return;
-                _draft.FolderPattern = _folderPatternTextBox.Text;
+                _draft.FolderPattern = text;
                 MarkDirty();
-                RefreshFolderPreview();
                 ClearFeedback();
             };
-            AddSettingRow(settings, "日期文件夹名", _folderPatternTextBox);
-
-            var patternHelp = new Label
-            {
-                Text = "示例：巡检-yyyy-MM-dd",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.SmallFont,
-                ForeColor = UiTheme.WeakTextColor,
-                BackColor = UiTheme.CardBackColor
-            };
-            AddSettingFullRow(settings, patternHelp);
-
-            _folderPreviewTextBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                ReadOnly = true,
-                Font = UiTheme.SmallFont,
-                BackColor = UiTheme.PageBackColor,
-                AccessibleName = "当前日期文件夹完整路径预览"
-            };
-            AddSettingRow(settings, "当前路径预览", _folderPreviewTextBox);
-
-            _autoClearCheckBox = new CheckBox
-            {
-                Text = "复制凭据后 30 秒自动清空剪贴板",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                AccessibleName = "复制后自动清空剪贴板"
-            };
-            _autoClearCheckBox.CheckedChanged += delegate
+            page.AutoClearChanged += delegate(bool value)
             {
                 if (_loading) return;
-                _draft.AutoClearClipboard = _autoClearCheckBox.Checked;
+                _draft.AutoClearClipboard = value;
                 MarkDirty();
             };
-            AddSettingFullRow(settings, _autoClearCheckBox);
-
-            _uiScaleComboBox = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Width = 150,
-                MinimumSize = new Size(140, 0),
-                Font = UiTheme.BodyFont,
-                AccessibleName = "界面缩放"
-            };
-            for (int i = 0; i < UiScale.Count; i++)
-                _uiScaleComboBox.Items.Add(UiScale.TextForIndex(i));
-            _uiScaleComboBox.SelectedIndexChanged += delegate
+            page.UiScaleIndexChanged += delegate(int index)
             {
                 if (_loading) return;
-                _draft.UiScalePercent = UiScale.PercentForIndex(_uiScaleComboBox.SelectedIndex);
+                _draft.UiScalePercent = UiScale.PercentForIndex(index);
                 MarkDirty();
             };
-            AddSettingRow(settings, "界面缩放", _uiScaleComboBox);
-
-            Panel storageCard = UiTheme.CreateSectionCard("存储与界面", settings);
-            outer.Controls.Add(storageCard);
-
-            FlowLayoutPanel planStack;
-            Panel planCard = UiTheme.CreateSectionCard("巡检计划", out planStack);
-            _planModeCheckBox = new CheckBox
-            {
-                Text = "开启今日巡检计划",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0, 0, 0, 2),
-                AccessibleName = "开启今日巡检计划"
-            };
-            _planModeCheckBox.CheckedChanged += delegate
+            page.PlanModeChanged += delegate(bool value)
             {
                 if (_loading) return;
-                _draft.PlanModeEnabled = _planModeCheckBox.Checked;
+                _draft.PlanModeEnabled = value;
                 MarkDirty();
             };
-            var hideTitle = new Label
+            page.HideVisitedChanged += delegate(bool value)
             {
-                Text = "已点过设备",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.SmallFont,
-                ForeColor = UiTheme.SecondaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0, 8, 0, 4)
-            };
-            _hideVisitedTrueRadio = new RadioButton
-            {
-                Text = "隐藏已点过",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0, 0, 0, 3),
-                AccessibleName = "隐藏已点过设备"
-            };
-            _hideVisitedFalseRadio = new RadioButton
-            {
-                Text = "保留并显示已点过",
-                AutoSize = true,
-                MaximumSize = new Size(360, 0),
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0),
-                AccessibleName = "保留已点过设备并显示对勾"
-            };
-            _hideVisitedTrueRadio.CheckedChanged += delegate
-            {
-                if (_loading || !_hideVisitedTrueRadio.Checked) return;
-                _draft.HideVisitedDevices = true;
+                if (_loading) return;
+                _draft.HideVisitedDevices = value;
                 MarkDirty();
             };
-            _hideVisitedFalseRadio.CheckedChanged += delegate
+            page.CaptureModeChanged += delegate(CaptureMode mode)
             {
-                if (_loading || !_hideVisitedFalseRadio.Checked) return;
-                _draft.HideVisitedDevices = false;
-                MarkDirty();
+                if (_loading) return;
+                SetCaptureMode(mode);
             };
-            planStack.Controls.Add(_planModeCheckBox);
-            planStack.Controls.Add(hideTitle);
-            planStack.Controls.Add(_hideVisitedTrueRadio);
-            planStack.Controls.Add(_hideVisitedFalseRadio);
-            outer.Controls.Add(planCard);
 
-            var modes = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = true,
-                Margin = new Padding(0),
-                BackColor = UiTheme.CardBackColor
-            };
-            _modeAutoRadio = new RadioButton
-            {
-                Text = "自动（推荐）",
-                AutoSize = true,
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0, 0, 14, 0)
-            };
-            _modePrintWindowRadio = new RadioButton
-            {
-                Text = "仅 PrintWindow",
-                AutoSize = true,
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0, 0, 14, 0)
-            };
-            _modeBitBltRadio = new RadioButton
-            {
-                Text = "仅屏幕拷贝",
-                AutoSize = true,
-                Font = UiTheme.BodyFont,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.CardBackColor,
-                Margin = new Padding(0)
-            };
-            _modeAutoRadio.CheckedChanged += delegate { if (!_loading && _modeAutoRadio.Checked) SetCaptureMode(CaptureMode.Auto); };
-            _modePrintWindowRadio.CheckedChanged += delegate { if (!_loading && _modePrintWindowRadio.Checked) SetCaptureMode(CaptureMode.PrintWindowOnly); };
-            _modeBitBltRadio.CheckedChanged += delegate { if (!_loading && _modeBitBltRadio.Checked) SetCaptureMode(CaptureMode.BitBltOnly); };
-            modes.Controls.Add(_modeAutoRadio);
-            modes.Controls.Add(_modePrintWindowRadio);
-            modes.Controls.Add(_modeBitBltRadio);
-            Panel modeCard = UiTheme.CreateSectionCard("截图模式", modes);
-            outer.Controls.Add(modeCard);
+            _storagePage = page;
+            _rootPathTextBox = page.RootPathTextBox;
+            _rootStatusLabel = page.RootStatusLabel;
+            _usbRootPathTextBox = page.UsbRootPathTextBox;
+            _folderPatternTextBox = page.FolderPatternTextBox;
+            _folderPreviewTextBox = page.FolderPreviewTextBox;
+            _autoClearCheckBox = page.AutoClearCheckBox;
+            _uiScaleComboBox = page.UiScaleComboBox;
+            _planModeCheckBox = page.PlanModeCheckBox;
+            _hideVisitedTrueRadio = page.HideVisitedTrueRadio;
+            _hideVisitedFalseRadio = page.HideVisitedFalseRadio;
+            _modeAutoRadio = page.ModeAutoRadio;
+            _modePrintWindowRadio = page.ModePrintWindowRadio;
+            _modeBitBltRadio = page.ModeBitBltRadio;
 
-            _pageMetas[page].UpdateContent = delegate(int contentWidth, int remainingHeight)
+            host.SuspendLayout();
+            try
             {
-                SetWrappedWidth(storageCard, contentWidth);
-                int storageInner = Math.Max(L(160), contentWidth - storageCard.Padding.Horizontal);
-                SetWrappedWidth(settings, storageInner);
-                SetWrappedWidth(_rootStatusLabel, storageInner);
-                SetWrappedWidth(patternHelp, storageInner);
-                SetWrappedWidth(_autoClearCheckBox, storageInner);
+                host.Controls.Add(page);
+            }
+            finally
+            {
+                host.ResumeLayout(true);
+            }
+            page.PerformFlatLayout(true);
+        }
 
-                SetWrappedWidth(planCard, contentWidth);
-                int planInner = Math.Max(L(160), contentWidth - planCard.Padding.Horizontal);
-                SetWrappedWidth(planStack, planInner);
-                SetWrappedWidth(_planModeCheckBox, planInner);
-                SetWrappedWidth(_hideVisitedTrueRadio, planInner);
-                SetWrappedWidth(_hideVisitedFalseRadio, planInner);
-
-                SetWrappedWidth(modeCard, contentWidth);
-                int modeInner = Math.Max(L(160), contentWidth - modeCard.Padding.Horizontal);
-                SetWrappedWidth(modes, modeInner);
-            };
-            return page;
+        private Panel BuildStoragePage()
+        {
+            Panel host = CreateLazyStorageHost();
+            PopulateStoragePage(host);
+            return host;
         }
 
         private Panel BuildTransferPage()
@@ -1317,7 +1130,7 @@ namespace InspectionWidget
             };
             var aboutVersion = new Label
             {
-                Text = "巡检助手 v1.2.2",
+                Text = "巡检助手 v2.0.0",
                 Font = UiTheme.SmallFont,
                 ForeColor = UiTheme.SecondaryTextColor,
                 AutoSize = true,
@@ -1411,28 +1224,57 @@ namespace InspectionWidget
         {
             if (index == _currentGroup)
                 return;
-            if (!CommitDeviceOperation())
-                return;
+            // 仅在离开设备页且存在未提交编辑或版本号变化时才触发提交
+            if (_currentGroup == GroupDevices && _deviceEditor != null && _deviceEditor.NeedsCommit)
+            {
+                if (!CommitDeviceOperation())
+                    return;
+            }
             SetGroup(index);
         }
 
         private void SetGroup(int index)
         {
-            _currentGroup = index;
-            for (int i = 0; i < _groupPanels.Length; i++)
+            int prev = _currentGroup;
+            if (index == GroupStorage)
+                EnsureStoragePageBuilt();
+            if (_presenter != null && prev >= 0 && prev < _groupPanels.Length && _groupPanels[prev] != null)
             {
-                bool active = i == index;
-                if (_groupPanels[i].Visible != active)
-                    _groupPanels[i].Visible = active;
-                _navButtons[i].Font = active ? UiTheme.BodyBoldFont : UiTheme.BodyFont;
-                _navButtons[i].ForeColor = active ? UiTheme.AccentColor : UiTheme.PrimaryTextColor;
-                _navButtons[i].BackColor = active ? UiTheme.SelectedNavBackColor : UiTheme.SurfaceColor;
+                var prevScroll = prev == GroupStorage ? (ScrollableControl)_storagePage : _groupPanels[prev];
+                if (prevScroll != null)
+                    _presenter.SaveScrollY(prev, -prevScroll.AutoScrollPosition.Y);
             }
+
+            _currentGroup = index;
+            if (prev >= 0 && prev < _groupPanels.Length && prev != index)
+            {
+                if (_groupPanels[prev].Visible)
+                    _groupPanels[prev].Visible = false;
+                _navButtons[prev].Font = UiTheme.BodyFont;
+                _navButtons[prev].ForeColor = UiTheme.PrimaryTextColor;
+                _navButtons[prev].BackColor = UiTheme.SurfaceColor;
+            }
+            if (!_groupPanels[index].Visible)
+                _groupPanels[index].Visible = true;
+            _navButtons[index].Font = UiTheme.BodyBoldFont;
+            _navButtons[index].ForeColor = UiTheme.AccentColor;
+            _navButtons[index].BackColor = UiTheme.SelectedNavBackColor;
+
             _navAccent.Location = new Point(0, _navButtons[index].Top);
             _navAccent.BringToFront();
             if (index == GroupTransfer)
                 RefreshAboutLabels();
-            UpdatePageLayout(_groupPanels[index]);
+            if (index == GroupStorage && _storagePage != null)
+            {
+                _storagePage.PerformFlatLayout(false);
+                int sy = _presenter != null ? _presenter.GetScrollY(GroupStorage) : 0;
+                if (sy > 0)
+                    _storagePage.AutoScrollPosition = new Point(0, sy);
+            }
+            else
+            {
+                UpdatePageLayout(_groupPanels[index]);
+            }
         }
 
         private bool CommitDeviceOperation()
@@ -1468,73 +1310,57 @@ namespace InspectionWidget
 
         private void SyncStorageControls()
         {
-            if (_rootPathTextBox == null) return;
-            _rootPathTextBox.Text = _draft.RootPath ?? string.Empty;
-            if (_usbRootPathTextBox != null)
-                _usbRootPathTextBox.Text = _draft.UsbSyncRootPath ?? string.Empty;
-            if (_feedbackToolTip != null)
-            {
-                _feedbackToolTip.SetToolTip(_rootPathTextBox, _rootPathTextBox.Text);
-                if (_usbRootPathTextBox != null)
-                    _feedbackToolTip.SetToolTip(_usbRootPathTextBox, _usbRootPathTextBox.Text);
-            }
-            _folderPatternTextBox.Text = FolderNamePattern.Normalize(_draft.FolderPattern);
-            _autoClearCheckBox.Checked = _draft.AutoClearClipboard;
-            _uiScaleComboBox.SelectedIndex = UiScale.IndexForPercent(_draft.UiScalePercent);
-            _modeAutoRadio.Checked = _draft.CaptureMode == CaptureMode.Auto;
-            _modePrintWindowRadio.Checked = _draft.CaptureMode == CaptureMode.PrintWindowOnly;
-            _modeBitBltRadio.Checked = _draft.CaptureMode == CaptureMode.BitBltOnly;
-            if (_planModeCheckBox != null)
-                _planModeCheckBox.Checked = _draft.PlanModeEnabled;
-            if (_hideVisitedTrueRadio != null && _hideVisitedFalseRadio != null)
-            {
-                _hideVisitedTrueRadio.Checked = _draft.HideVisitedDevices;
-                _hideVisitedFalseRadio.Checked = !_draft.HideVisitedDevices;
-            }
-            RefreshFolderPreview();
+            if (_storagePage == null) return;
+            bool visible;
+            string statusText;
+            Color statusColor;
+            ComputeRootStatus(out visible, out statusText, out statusColor);
+            _rootStatusVisible = visible;
+            _storagePage.SyncFromDraft(_draft, visible, statusText, statusColor);
         }
 
-        private bool _rootStatusVisible;
-
-        private void RefreshRootStatus()
+        private void ComputeRootStatus(out bool visible, out string text, out Color color)
         {
-            bool visible;
             if (string.IsNullOrEmpty(_draft.RootPath))
             {
-                _rootStatusLabel.Text = "尚未设置保存目录";
-                _rootStatusLabel.ForeColor = UiTheme.ErrorColor;
+                text = "尚未设置保存目录";
+                color = UiTheme.ErrorColor;
                 visible = true;
             }
             else if (!string.Equals(_draft.RootPath, _savedConfig.RootPath, StringComparison.OrdinalIgnoreCase))
             {
-                _rootStatusLabel.Text = "已更改，应用后生效";
-                _rootStatusLabel.ForeColor = UiTheme.SecondaryTextColor;
+                text = "已更改，应用后生效";
+                color = UiTheme.SecondaryTextColor;
                 visible = true;
             }
             else
             {
-                _rootStatusLabel.Text = string.Empty;
+                text = string.Empty;
+                color = UiTheme.WeakTextColor;
                 visible = false;
             }
-            bool stateChanged = _rootStatusVisible != visible;
+        }
+
+        private void RefreshRootStatus()
+        {
+            if (_storagePage == null)
+                return;
+            bool visible;
+            string text;
+            Color color;
+            ComputeRootStatus(out visible, out text, out color);
             _rootStatusVisible = visible;
-            if (_rootStatusLabel.Visible != visible)
-                _rootStatusLabel.Visible = visible;
-            if (stateChanged)
-                InvalidatePageLayout(_groupPanels[GroupStorage]);
+            _storagePage.SetRootStatus(visible, text, color);
             if (_feedbackToolTip != null && _rootPathTextBox != null)
                 _feedbackToolTip.SetToolTip(_rootPathTextBox, _rootPathTextBox.Text);
         }
 
         private void RefreshFolderPreview()
         {
+            if (_storagePage == null)
+                return;
             string pattern = _folderPatternTextBox == null ? _draft.FolderPattern : _folderPatternTextBox.Text;
-            string folder = FolderNamePattern.Format(FolderNamePattern.Normalize(pattern), DateTime.Now);
-            _folderPreviewTextBox.Text = string.IsNullOrEmpty(_draft.RootPath)
-                ? folder + "（未设置根目录）"
-                : Path.Combine(_draft.RootPath, folder);
-            if (_feedbackToolTip != null)
-                _feedbackToolTip.SetToolTip(_folderPreviewTextBox, _folderPreviewTextBox.Text);
+            _storagePage.SchedulePreviewRefresh(_draft.RootPath, pattern);
         }
 
         private void ChangeRootPath()
@@ -2238,8 +2064,11 @@ namespace InspectionWidget
         private void MarkDirty()
         {
             if (_loading) return;
-            _dirty = true;
-            UpdateTitle();
+            if (!_dirty)
+            {
+                _dirty = true;
+                UpdateTitle();
+            }
         }
 
         private void UpdateTitle()
@@ -2279,15 +2108,19 @@ namespace InspectionWidget
                 return false;
             }
 
-            int scale = _uiScaleComboBox.SelectedIndex >= 0
+            if (_storagePage != null)
+                _storagePage.FlushPreview();
+
+            int scale = (_uiScaleComboBox != null && _uiScaleComboBox.SelectedIndex >= 0)
                 ? UiScale.PercentForIndex(_uiScaleComboBox.SelectedIndex)
                 : _draft.UiScalePercent;
-            CaptureMode mode = _modePrintWindowRadio.Checked
+            CaptureMode mode = _modePrintWindowRadio != null && _modePrintWindowRadio.Checked
                 ? CaptureMode.PrintWindowOnly
-                : (_modeBitBltRadio.Checked ? CaptureMode.BitBltOnly : CaptureMode.Auto);
+                : ((_modeBitBltRadio != null && _modeBitBltRadio.Checked) ? CaptureMode.BitBltOnly : _draft.CaptureMode);
             bool planMode = _planModeCheckBox != null ? _planModeCheckBox.Checked : _draft.PlanModeEnabled;
             bool hideVisited = _hideVisitedTrueRadio != null ? _hideVisitedTrueRadio.Checked : _draft.HideVisitedDevices;
-            string pattern = (_folderPatternTextBox.Text ?? string.Empty).Trim();
+            string pattern = (_folderPatternTextBox != null ? (_folderPatternTextBox.Text ?? string.Empty) : (_draft.FolderPattern ?? string.Empty)).Trim();
+            bool autoClear = _autoClearCheckBox != null ? _autoClearCheckBox.Checked : _draft.AutoClearClipboard;
             outcome = SettingsSaveCoordinator.Build(
                 _draft.SnapshotForTransferPreview(),
                 _draft.DeviceNames(),
@@ -2296,7 +2129,7 @@ namespace InspectionWidget
                 _draft.RootPath,
                 _draft.UsbSyncRootPath,
                 pattern,
-                _autoClearCheckBox.Checked,
+                autoClear,
                 scale,
                 mode,
                 planMode,
@@ -2304,6 +2137,8 @@ namespace InspectionWidget
                 _protector);
             if (!outcome.Saved)
             {
+                if (outcome.ErrorGroup == GroupStorage)
+                    EnsureStoragePageBuilt();
                 Control focus = null;
                 if (outcome.ErrorGroup == GroupDevices)
                     focus = _deviceEditor.Grid;

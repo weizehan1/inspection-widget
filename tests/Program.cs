@@ -43,6 +43,7 @@ namespace InspectionWidget.Tests
             InspectionFileTransferServiceTests.RunAll();
             HotkeySpecTests.RunAll();
             LayoutMetricsTests.RunAll();
+            SettingsPerformanceTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)
