@@ -181,7 +181,6 @@ namespace InspectionWidget
         }
 
         private readonly IClock _clock;
-        private readonly ScreenshotSaver _saver = new ScreenshotSaver();
         private OwnedFileVerifier _ownedVerifier;
         private CaptureTransactionStore _txStore;
         private CaptureCoordinator _coordinator;
@@ -790,6 +789,8 @@ namespace InspectionWidget
             if (_config == null)
                 return;
             ApplyScaleAndRebuild(true, true);
+            if (_reviewStrip != null && !_reviewStrip.IsDisposed)
+                _reviewStrip.UpdateMetrics(CurrentMetrics);
         }
 
         protected override void OnSizeChanged(EventArgs e)
@@ -2576,7 +2577,12 @@ namespace InspectionWidget
             {
                 string dev = ResolveFocusedDeviceName();
                 if (!string.IsNullOrEmpty(dev))
-                    OnDeviceRowActivated(dev);
+                {
+                    if (_session != null && _session.Plan.IsVisited(dev))
+                        BeginRecaptureForDevice(dev);
+                    else
+                        OnDeviceRowActivated(dev);
+                }
             };
 
             _focusPrevButton = MakeFocusButton("上一台", font11, "切换到上一台设备", null, SecondaryTextColor);
@@ -2924,7 +2930,7 @@ namespace InspectionWidget
             if (_focusWarningVisible)
                 y += M(15) + M(3);
             int bindingBtnH = Math.Max(metrics.CompactButtonHeight, M(28));
-            int innerW = Math.Max(M(120), cardWidth - M(26));
+            int innerW = Math.Max(M(120), cardWidth - M(14) - M(12));
             int gap = M(6);
             int extraL = M(14);
             int wLink = MeasureFocusButtonWidth("打开网址", Font11, metrics, extraL);
@@ -3930,6 +3936,7 @@ namespace InspectionWidget
                 _modalDialogDepth--;
             }
 
+            InspectionProgressSnapshot withdrawSavedSnap = null;
             CorrectionResult res = _coordinator.WithdrawCapture(
                 activeRec,
                 _config.RootPath,
@@ -3938,23 +3945,18 @@ namespace InspectionWidget
                 {
                     if (_session == null) return true;
                     string pErr;
-                    InspectionProgressSnapshot snap = _session.Plan.CreateSnapshot();
-                    if (snap.VisitedDevices != null)
-                        snap.VisitedDevices.RemoveAll(delegate(string v) { return string.Equals(v, device, StringComparison.OrdinalIgnoreCase); });
-                    snap.CaptureRecords = _coordinator.ExportRecords();
-                    snap.Revision = Math.Max(snap.Revision, updated.Revision);
-                    snap.LastOperationId = updated.OperationId;
-                    return _session.SavePreparedSnapshotLocked(snap, out pErr);
+                    return _session.TryCommitWithdrawOrRestoreLocked(
+                        device, false, updated, _coordinator.ExportRecords(),
+                        out withdrawSavedSnap, out pErr);
                 });
             if (!res.Success)
             {
                 ShowPersistentFeedback("撤回失败：" + res.Error, ErrorColor);
                 return;
             }
-            if (_session != null)
+            if (_session != null && withdrawSavedSnap != null)
             {
-                _session.Plan.Unmark(device);
-                _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), _coordinator.Revision, res.UpdatedRecord != null ? res.UpdatedRecord.OperationId : null);
+                _session.Plan.ApplyAuthoritativeSnapshot(withdrawSavedSnap);
             }
             _thumbCache.RemoveByPrefix(activeRec.CaptureId ?? string.Empty);
             // P1-04：撤回后立即失效同日 Ctrl+Z 快捷目标
@@ -3980,6 +3982,7 @@ namespace InspectionWidget
             if (_coordinator == null || withdrawnRec == null || string.IsNullOrEmpty(_config.RootPath))
                 return;
             DateTime date = _session != null ? _session.Plan.Date : _clock.Now.Date;
+            InspectionProgressSnapshot restoreSavedSnap = null;
             CorrectionResult res = _coordinator.RestoreWithdrawn(
                 withdrawnRec,
                 _config.RootPath,
@@ -3988,32 +3991,18 @@ namespace InspectionWidget
                 {
                     if (_session == null) return true;
                     string pErr;
-                    InspectionProgressSnapshot snap = _session.Plan.CreateSnapshot();
-                    if (snap.VisitedDevices == null) snap.VisitedDevices = new List<string>();
-                    bool exists = false;
-                    for (int i = 0; i < snap.VisitedDevices.Count; i++)
-                    {
-                        if (string.Equals(snap.VisitedDevices[i], device, StringComparison.OrdinalIgnoreCase))
-                        {
-                            exists = true;
-                            break;
-                        }
-                    }
-                    if (!exists) snap.VisitedDevices.Add(device);
-                    snap.CaptureRecords = _coordinator.ExportRecords();
-                    snap.Revision = Math.Max(snap.Revision, updated.Revision);
-                    snap.LastOperationId = updated.OperationId;
-                    return _session.SavePreparedSnapshotLocked(snap, out pErr);
+                    return _session.TryCommitWithdrawOrRestoreLocked(
+                        device, true, updated, _coordinator.ExportRecords(),
+                        out restoreSavedSnap, out pErr);
                 });
             if (!res.Success)
             {
                 ShowPersistentFeedback("恢复失败：" + res.Error, ErrorColor);
                 return;
             }
-            if (_session != null)
+            if (_session != null && restoreSavedSnap != null)
             {
-                _session.Plan.MarkVisited(device, _session.Plan.CurrentToken);
-                _session.Plan.SyncCaptureRecords(_coordinator.ExportRecords(), _coordinator.Revision, res.UpdatedRecord != null ? res.UpdatedRecord.OperationId : null);
+                _session.Plan.ApplyAuthoritativeSnapshot(restoreSavedSnap);
             }
             RebuildPlanCard();
             RebuildDeviceButtons();
@@ -4047,8 +4036,11 @@ namespace InspectionWidget
             _modalDialogDepth++;
             try
             {
-                using (var dlg = new DailyZipPreviewDialog(_config.RootPath, snapshotRecords, _ownedVerifier, date, defaultZip))
+                double dlgScale = ScaleFactor;
+                UiTheme.UseFontScale(dlgScale);
+                using (var dlg = new DailyZipPreviewDialog(_config.RootPath, snapshotRecords, _ownedVerifier, _txStore, date, defaultZip, dlgScale))
                 {
+                    UiTheme.ScaleLayout(dlg, dlgScale);
                     if (dlg.ShowDialog(this) != DialogResult.OK)
                         return;
                     chosenOutput = dlg.SelectedOutputPath;
@@ -4458,6 +4450,8 @@ namespace InspectionWidget
             {
                 using (var form = new SettingsForm(_config, _store, _protector, systemDpiScale))
                 {
+                    if (_session != null)
+                        form.SeedKnownDeviceIds(_session.Plan.ExportDeviceIds());
                     form.Saved += delegate
                     {
                         anySaved = true;
@@ -4478,9 +4472,7 @@ namespace InspectionWidget
                             InitializeTransactionServices();
                             InvalidateTransientCaptureState();
                         }
-                        _privacyMode = _config.PrivacyMode;
-                        if (_reviewStrip != null && !_reviewStrip.IsDisposed)
-                            _reviewStrip.PrivacyMode = _privacyMode;
+                        PrivacyMode = _config.PrivacyMode;
                         _animations.ReduceMotion = VectorIcons.ShouldReduceMotion(_config.ReduceMotion);
                         ReconcilePendingRequestAfterSettings(form.LastAppliedDeviceRenames);
                         if (_coordinator != null && form.LastAppliedDeviceRenames != null)
@@ -5074,7 +5066,10 @@ namespace InspectionWidget
                     string dev = ResolveFocusedDeviceName();
                     if (!string.IsNullOrEmpty(dev) && ScreenshotAvailable)
                     {
-                        OnDeviceRowActivated(dev);
+                        if (_session != null && _session.Plan.IsVisited(dev))
+                            BeginRecaptureForDevice(dev);
+                        else
+                            OnDeviceRowActivated(dev);
                         return true;
                     }
                 }
@@ -5425,7 +5420,7 @@ namespace InspectionWidget
                     _recaptureModeActive = false;
                     _recaptureTarget = null;
                     if (_reviewStrip != null && _reviewStrip.Visible)
-                        _reviewStrip.Dismiss();
+                        _reviewStrip.Dismiss(true);
                     OnTargetResolved(result, _stateMachine.CurrentRequestId);
                     break;
                 default: // Gone
@@ -5664,27 +5659,38 @@ namespace InspectionWidget
                     break;
                 case CaptureStatus.SuspectProtected:
                     ShowFeedback("该窗口可能受系统保护，截不到画面", true);
+                    RestoreRecaptureTargetOnFailure(_currentRequest);
                     completed = _stateMachine.FailCapture();
                     break;
                 case CaptureStatus.WindowGone:
                     ShowFeedback(string.IsNullOrEmpty(outcome.Message) ? "该窗口已关闭，请重新点选" : outcome.Message, true);
+                    RestoreRecaptureTargetOnFailure(_currentRequest);
                     completed = _stateMachine.FailCapture();
                     break;
                 default: // Failed
                     ShowFeedback(string.IsNullOrEmpty(outcome.Message) ? "截图失败，请重试" : outcome.Message, true);
-                    _recaptureModeActive = false;
-                    _recaptureTarget = null;
+                    RestoreRecaptureTargetOnFailure(_currentRequest);
                     completed = _stateMachine.FailCapture();
                     break;
             }
 
             if (completed)
             {
-                _recaptureModeActive = false;
-                _recaptureTarget = null;
                 OnStateChanged(); // 回 Idle → 集中点停钩（Capturing 时钩已停，幂等）
                 SyncRolloverUiIfIdle();
                 TryMaybeShowCompletionPrompt();
+            }
+        }
+
+        private void RestoreRecaptureTargetOnFailure(CaptureRequest request)
+        {
+            // P0-01：抓图失败时保留原不可变重截请求供用户重试；仅在显式取消、切换其他设备或重置时清除
+            if (request != null
+                && request.OperationType == CaptureTxOperationType.Recapture
+                && request.TargetRecordSnapshot != null)
+            {
+                _recaptureModeActive = true;
+                _recaptureTarget = request.TargetRecordSnapshot.Clone();
             }
         }
 
@@ -5720,12 +5726,13 @@ namespace InspectionWidget
             CaptureCoordinator coordCopy = _coordinator;
             InspectionSessionController sessionCopy = _session;
             bool planModeCopy = sessionCopy != null && sessionCopy.PlanModeEnabled;
+            // P0-05：在 UI 线程预先冻结基线快照，后台线程严禁读取共享 _session.Plan！
+            InspectionProgressSnapshot uiBaseSnapshot = sessionCopy != null ? sessionCopy.Plan.CreateSnapshot() : null;
             var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
             {
                 StorageSaveResult result;
                 CaptureRecord committedRec = null;
-                List<CaptureRecord> committedRecordsSnapshot = null;
-                int committedRevision = 0;
+                InspectionProgressSnapshot committedSnapshot = null;
                 try
                 {
                     if (coordCopy != null && request != null && !string.IsNullOrEmpty(request.RootPath))
@@ -5753,16 +5760,18 @@ namespace InspectionWidget
                                     delegate(CaptureRecord updated)
                                     {
                                         if (sessionCopy == null) return true;
-                                        // P0-05：后台严禁直接修改 UI 共享的 _session.Plan！仅对克隆快照原子落盘。
+                                        // P0-04 / P0-05：锁内重载权威磁盘合并保存并返回权威快照，后台零接触 UI 共享 Plan！
                                         string pErr;
                                         List<CaptureRecord> exp = coordCopy.ExportRecords();
-                                        return sessionCopy.PersistCoordinatorStateLocked(exp, updated.Revision, updated.OperationId, out pErr);
+                                        return sessionCopy.TryCommitPreparedCaptureLocked(
+                                            uiBaseSnapshot, updated, exp,
+                                            request.Date, request.RoundId, request.Device,
+                                            null, false, true,
+                                            out committedSnapshot, out pErr);
                                     });
                                 if (recapRes.Success)
                                 {
                                     committedRec = recapRes.UpdatedRecord;
-                                    committedRecordsSnapshot = coordCopy.ExportRecords();
-                                    committedRevision = coordCopy.Revision;
                                     result = new StorageSaveResult { Saved = true, FullPath = recapRes.AffectedPath, UsedFallback = false };
                                 }
                                 else
@@ -5786,55 +5795,19 @@ namespace InspectionWidget
                                 delegate(CaptureRecord newRec)
                                 {
                                     if (sessionCopy == null) return true;
-                                    // P0-05：构造含本次已提交记录、已点状态与路径的独立快照落盘，不触碰 UI 线程的 _session.Plan！
+                                    // P0-04 / P0-05：锁内重载权威磁盘合并保存并返回权威快照，后台零接触 UI 共享 Plan！
                                     string fullCommitted = Path.Combine(request.RootPath, newRec.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                                    InspectionProgressSnapshot snap = sessionCopy.Plan.CreateSnapshot();
-                                    if (snap.VisitedDevices == null) snap.VisitedDevices = new List<string>();
-                                    if (planModeCopy && !string.IsNullOrWhiteSpace(request.Device))
-                                    {
-                                        bool exists = false;
-                                        for (int i = 0; i < snap.VisitedDevices.Count; i++)
-                                        {
-                                            if (string.Equals(snap.VisitedDevices[i], request.Device, StringComparison.OrdinalIgnoreCase))
-                                            {
-                                                exists = true;
-                                                break;
-                                            }
-                                        }
-                                        if (!exists) snap.VisitedDevices.Add(request.Device);
-                                    }
-                                    if (snap.SavedPaths == null) snap.SavedPaths = new List<string>();
-                                    bool pathExists = false;
-                                    for (int i = 0; i < snap.SavedPaths.Count; i++)
-                                    {
-                                        if (string.Equals(snap.SavedPaths[i], fullCommitted, StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            pathExists = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!pathExists) snap.SavedPaths.Add(fullCommitted);
                                     List<CaptureRecord> exp = coordCopy.ExportRecords();
-                                    snap.CaptureRecords = exp;
-                                    var latest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                                    for (int i = 0; i < exp.Count; i++)
-                                    {
-                                        CaptureRecord r = exp[i];
-                                        if ((r.Status == CaptureRecordStatus.Active || r.Status == CaptureRecordStatus.Staged)
-                                            && !string.IsNullOrWhiteSpace(r.DeviceId))
-                                            latest[r.DeviceId] = r.CaptureId;
-                                    }
-                                    snap.LatestCaptureByDevice = latest;
-                                    snap.Revision = Math.Max(snap.Revision, newRec.Revision);
-                                    snap.LastOperationId = newRec.OperationId;
                                     string pErr;
-                                    return sessionCopy.SavePreparedSnapshotLocked(snap, out pErr);
+                                    return sessionCopy.TryCommitPreparedCaptureLocked(
+                                        uiBaseSnapshot, newRec, exp,
+                                        request.Date, request.RoundId, request.Device,
+                                        fullCommitted, planModeCopy, false,
+                                        out committedSnapshot, out pErr);
                                 });
                             if (commitRes.Success)
                             {
                                 committedRec = coordCopy.LastCorrectable;
-                                committedRecordsSnapshot = coordCopy.ExportRecords();
-                                committedRevision = coordCopy.Revision;
                                 result = new StorageSaveResult { Saved = true, FullPath = commitRes.FullPath, UsedFallback = false };
                             }
                             else
@@ -5865,7 +5838,7 @@ namespace InspectionWidget
                 }
                 try
                 {
-                    BeginInvoke(new Action(delegate { OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, committedRec, committedRecordsSnapshot, committedRevision); }));
+                    BeginInvoke(new Action(delegate { OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, committedRec, committedSnapshot); }));
                 }
                 catch (Exception)
                 {
@@ -5879,15 +5852,15 @@ namespace InspectionWidget
 
         private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration)
         {
-            OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, null, null, 0);
+            OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, null, null);
         }
 
         private void OnSaveCompletedCore(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec)
         {
-            OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, committedRec, null, 0);
+            OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, committedRec, null);
         }
 
-        private void OnSaveCompletedCore(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec, List<CaptureRecord> committedRecordsSnapshot, int committedRevision)
+        private void OnSaveCompletedCore(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec, InspectionProgressSnapshot committedSnapshot)
         {
             if (_formClosing || IsDisposed)
             {
@@ -5907,21 +5880,13 @@ namespace InspectionWidget
                 image.Dispose();
                 _rootToolTip.SetToolTip(_rootLabel, result.FullPath);
 
-                // P0-05：仅在事务彻底提交成功后才在 UI 线程原子发布 Plan 状态变更！
+                // P0-04 / P0-05：直接应用后台已落盘的权威磁盘快照，绝对不再二次自增 Revision！
                 string progressErr = null;
-                if (_session != null && committedRec != null)
+                if (_session != null && committedSnapshot != null)
                 {
-                    InspectionPlanToken token = request != null ? request.PlanToken : default(InspectionPlanToken);
-                    if (request != null && request.OperationType != CaptureTxOperationType.Recapture)
-                    {
-                        if (_session.PlanModeEnabled && !string.IsNullOrWhiteSpace(request.Device))
-                            _session.Plan.MarkVisited(request.Device, token);
-                        _session.Plan.RecordSavedPath(result.FullPath, token);
-                    }
-                    if (committedRecordsSnapshot != null)
-                        _session.Plan.SyncCaptureRecords(committedRecordsSnapshot, committedRevision, committedRec.OperationId);
+                    _session.Plan.ApplyAuthoritativeSnapshot(committedSnapshot);
                 }
-                else if (_session != null)
+                else if (_session != null && committedRec == null)
                 {
                     InspectionPlanToken token = request != null ? request.PlanToken : default(InspectionPlanToken);
                     string savedDevice = request != null ? request.Device : null;
@@ -5980,10 +5945,14 @@ namespace InspectionWidget
                 return;
             }
 
-            // P0-01：保存失败时保留 _pendingRequest 中的不可变 TargetRecordSnapshot，重试绝不退回另存 A-1.png！
-            // 若本次非重截且刚发生失败，也清除可能残留的易变目标标志并让 Ctrl+Z 目标不指向未确认的新图。
-            _recaptureModeActive = false;
-            _recaptureTarget = null;
+            // P0-01：保存失败时保留 _pendingRequest 中的不可变 TargetRecordSnapshot，并保持重截目标供用户重新选窗/重试！
+            if (request != null && request.OperationType == CaptureTxOperationType.Recapture)
+                RestoreRecaptureTargetOnFailure(request);
+            else
+            {
+                _recaptureModeActive = false;
+                _recaptureTarget = null;
+            }
             string failFeedback;
             if (saveGeneration != _pendingGeneration || !IsImageUsable(image))
             {

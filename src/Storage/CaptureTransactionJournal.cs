@@ -121,6 +121,38 @@ namespace InspectionWidget.Storage
         public DateTime FrozenUtc { get; set; }
     }
 
+    /// <summary>独立持久化的撤回备份恢复凭证（不随 128 条终态日志窗口裁剪丢失）。</summary>
+    [DataContract]
+    public sealed class CaptureWithdrawnItem
+    {
+        [DataMember(Name = "captureId")]
+        public string CaptureId { get; set; }
+
+        [DataMember(Name = "deviceId", EmitDefaultValue = false)]
+        public string DeviceId { get; set; }
+
+        [DataMember(Name = "dateKey", EmitDefaultValue = false)]
+        public string DateKey { get; set; }
+
+        [DataMember(Name = "rootPath")]
+        public string RootPath { get; set; }
+
+        [DataMember(Name = "relativePath")]
+        public string RelativePath { get; set; }
+
+        [DataMember(Name = "withdrawnBackupRelativePath")]
+        public string WithdrawnBackupRelativePath { get; set; }
+
+        [DataMember(Name = "sha256")]
+        public string Sha256Hex { get; set; }
+
+        [DataMember(Name = "lengthBytes")]
+        public long LengthBytes { get; set; }
+
+        [DataMember(Name = "committedUtc")]
+        public DateTime CommittedUtc { get; set; }
+    }
+
     [DataContract]
     public sealed class CaptureTxJournalDoc
     {
@@ -133,6 +165,10 @@ namespace InspectionWidget.Storage
         /// <summary>持久化冻结项清单：保存其他设备 B、重载或日志裁剪均绝不得清除 A 的冻结态。</summary>
         [DataMember(Name = "frozenItems", EmitDefaultValue = false)]
         public List<CaptureFrozenItem> FrozenItems { get; set; }
+
+        /// <summary>独立持久化撤回恢复索引：不随 128 条日志滑动窗口裁剪丢失，仅在原位恢复成功后移除。</summary>
+        [DataMember(Name = "withdrawnItems", EmitDefaultValue = false)]
+        public List<CaptureWithdrawnItem> WithdrawnItems { get; set; }
     }
 
     /// <summary>
@@ -203,7 +239,8 @@ namespace InspectionWidget.Storage
                 {
                     Version = CurrentJournalVersion,
                     Entries = new List<CaptureTxJournalEntry>(),
-                    FrozenItems = new List<CaptureFrozenItem>()
+                    FrozenItems = new List<CaptureFrozenItem>(),
+                    WithdrawnItems = new List<CaptureWithdrawnItem>()
                 };
                 return true;
             }
@@ -270,6 +307,27 @@ namespace InspectionWidget.Storage
                             if (f == null || string.IsNullOrWhiteSpace(f.RootPath) || string.IsNullOrWhiteSpace(f.RelativePath))
                             {
                                 Freeze("事务日志冻结索引第 " + (i + 1) + " 项损坏，已安全冻结。");
+                                error = FrozenReason;
+                                return false;
+                            }
+                        }
+                    }
+                    if (loaded.WithdrawnItems == null)
+                    {
+                        loaded.WithdrawnItems = new List<CaptureWithdrawnItem>();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < loaded.WithdrawnItems.Count; i++)
+                        {
+                            CaptureWithdrawnItem w = loaded.WithdrawnItems[i];
+                            if (w == null
+                                || string.IsNullOrWhiteSpace(w.CaptureId)
+                                || string.IsNullOrWhiteSpace(w.RootPath)
+                                || string.IsNullOrWhiteSpace(w.RelativePath)
+                                || string.IsNullOrWhiteSpace(w.WithdrawnBackupRelativePath))
+                            {
+                                Freeze("事务日志撤回恢复索引第 " + (i + 1) + " 项损坏，已安全冻结。");
                                 error = FrozenReason;
                                 return false;
                             }
@@ -397,8 +455,10 @@ namespace InspectionWidget.Storage
                 doc.Version = CurrentJournalVersion;
                 if (doc.FrozenItems == null)
                     doc.FrozenItems = new List<CaptureFrozenItem>();
+                if (doc.WithdrawnItems == null)
+                    doc.WithdrawnItems = new List<CaptureWithdrawnItem>();
 
-                // 仅保留所有非终态/NeedsReview 记录 + 最近 64 条终态记录；FrozenItems 永不裁剪！
+                // 仅保留所有非终态/NeedsReview 记录 + 最近 64 条终态记录；FrozenItems 与 WithdrawnItems 永不裁剪！
                 if (doc.Entries.Count > 128)
                 {
                     var keep = new List<CaptureTxJournalEntry>();
@@ -435,6 +495,78 @@ namespace InspectionWidget.Storage
             }
         }
 
+        public static void EnsureWithdrawnItem(CaptureTxJournalDoc doc, CaptureTxJournalEntry entry)
+        {
+            if (doc == null || entry == null || string.IsNullOrWhiteSpace(entry.CaptureId))
+                return;
+            if (doc.WithdrawnItems == null)
+                doc.WithdrawnItems = new List<CaptureWithdrawnItem>();
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(entry.RootPath);
+            doc.WithdrawnItems.RemoveAll(delegate(CaptureWithdrawnItem w)
+            {
+                return w != null
+                    && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal)
+                    && string.Equals(w.CaptureId, entry.CaptureId, StringComparison.Ordinal);
+            });
+            doc.WithdrawnItems.Add(new CaptureWithdrawnItem
+            {
+                CaptureId = entry.CaptureId,
+                DeviceId = entry.DeviceId ?? string.Empty,
+                DateKey = entry.DateKey,
+                RootPath = entry.RootPath,
+                RelativePath = (entry.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'),
+                WithdrawnBackupRelativePath = (entry.WithdrawnBackupRelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'),
+                Sha256Hex = entry.Sha256Hex,
+                LengthBytes = entry.LengthBytes,
+                CommittedUtc = entry.UpdatedUtc == default(DateTime) ? DateTime.UtcNow : entry.UpdatedUtc
+            });
+        }
+
+        public static void RemoveWithdrawnItem(CaptureTxJournalDoc doc, string rootPath, string captureId)
+        {
+            if (doc == null || doc.WithdrawnItems == null || string.IsNullOrWhiteSpace(captureId))
+                return;
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
+            doc.WithdrawnItems.RemoveAll(delegate(CaptureWithdrawnItem w)
+            {
+                return w != null
+                    && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal)
+                    && string.Equals(w.CaptureId, captureId, StringComparison.Ordinal);
+            });
+        }
+
+        public static bool HasWithdrawnItem(
+            CaptureTxJournalDoc doc,
+            string rootPath,
+            string captureId,
+            string relPath,
+            string relBackupPath,
+            string expectedSha)
+        {
+            if (doc == null || doc.WithdrawnItems == null) return false;
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
+            string normRel = (relPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            string normBak = (relBackupPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            for (int i = doc.WithdrawnItems.Count - 1; i >= 0; i--)
+            {
+                CaptureWithdrawnItem w = doc.WithdrawnItems[i];
+                if (w != null
+                    && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(w.RootPath), normRoot, StringComparison.Ordinal)
+                    && string.Equals(w.CaptureId, captureId, StringComparison.Ordinal)
+                    && string.Equals((w.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp)
+                    && string.Equals((w.WithdrawnBackupRelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normBak, cmp)
+                    && (string.IsNullOrEmpty(expectedSha)
+                        || string.Equals(w.Sha256Hex, expectedSha, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public bool TryUpsert(CaptureTxJournalEntry entry, out string error)
         {
             return TryUpsert(entry, false, null, out error);
@@ -453,6 +585,10 @@ namespace InspectionWidget.Storage
             doc.Entries.Add(entry);
             if (addFrozenItem || entry.Phase == CaptureTxPhase.NeedsReview)
                 EnsureFrozenItem(doc, entry, frozenReason, entry.UpdatedUtc == default(DateTime) ? DateTime.UtcNow : entry.UpdatedUtc);
+            if (entry.OperationType == CaptureTxOperationType.Withdraw && entry.Phase == CaptureTxPhase.Committed)
+                EnsureWithdrawnItem(doc, entry);
+            if (entry.OperationType == CaptureTxOperationType.Restore && entry.Phase == CaptureTxPhase.Committed)
+                RemoveWithdrawnItem(doc, entry.RootPath, entry.CaptureId);
             return TrySave(doc, out error);
         }
 

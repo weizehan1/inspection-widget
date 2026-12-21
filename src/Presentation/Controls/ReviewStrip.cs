@@ -68,7 +68,7 @@ namespace InspectionWidget.Presentation.Controls
                 return;
             _remainingMs -= elapsedMs;
             if (_remainingMs <= 0)
-                Dismiss();
+                Dismiss(true);
             else
                 Invalidate(new Rectangle(0, Math.Max(0, Height - 3), Width, 3));
         }
@@ -160,7 +160,7 @@ namespace InspectionWidget.Presentation.Controls
                 var rect = new Rectangle((btn.Width - s) / 2, (btn.Height - s) / 2, s, s);
                 VectorIcons.Draw(e.Graphics, VectorIconKind.Close, rect, UiTheme.SecondaryTextColor, 1.6f);
             };
-            _closeButton.Click += delegate { Dismiss(); };
+            _closeButton.Click += delegate { Dismiss(true); };
 
             Controls.Add(_thumbBox);
             Controls.Add(_titleLabel);
@@ -191,7 +191,7 @@ namespace InspectionWidget.Presentation.Controls
                     return;
                 _remainingMs -= _countdownTimer.Interval;
                 if (_remainingMs <= 0)
-                    Dismiss();
+                    Dismiss(true);
                 else
                     Invalidate(new Rectangle(0, Math.Max(0, Height - 3), Width, 3));
             };
@@ -409,8 +409,8 @@ namespace InspectionWidget.Presentation.Controls
                 Font = font,
                 FlatStyle = FlatStyle.Flat,
                 UseCompatibleTextRendering = false,
-                BackColor = UiTheme.CardBackColor,
-                ForeColor = UiTheme.PrimaryTextColor,
+                BackColor = UiTheme.EffectiveCardBack,
+                ForeColor = UiTheme.EffectivePrimaryText,
                 Cursor = Cursors.Hand,
                 AccessibleName = accessibleName
             };

@@ -399,6 +399,20 @@ namespace InspectionWidget.Config
             return config;
         }
 
+        private readonly Dictionary<string, string> _knownDeviceIds =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>注入运行时已知稳定 DeviceId（如来自 InspectionPlan/progress.json），首次添加绑定时直接复用，避免破坏既有截图归属。</summary>
+        public void SeedKnownDeviceIds(IDictionary<string, string> knownIds)
+        {
+            if (knownIds == null) return;
+            foreach (var kv in knownIds)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    _knownDeviceIds[kv.Key.Trim()] = kv.Value;
+            }
+        }
+
         public DeviceBindingEntry GetOrCreateBinding(string deviceName)
         {
             if (string.IsNullOrWhiteSpace(deviceName))
@@ -408,19 +422,37 @@ namespace InspectionWidget.Config
             {
                 DeviceBindingEntry b = DeviceBindings[i];
                 if (b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(b.DeviceId))
+                        _knownDeviceIds[trimmed] = b.DeviceId;
                     return b;
+                }
             }
-            var usedIds = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < DeviceBindings.Count; i++)
-            {
-                if (DeviceBindings[i] != null && !string.IsNullOrEmpty(DeviceBindings[i].DeviceId))
-                    usedIds.Add(DeviceBindings[i].DeviceId);
-            }
+            string existingStableId;
             string newId;
-            do
+            if (_knownDeviceIds.TryGetValue(trimmed, out existingStableId) && !string.IsNullOrWhiteSpace(existingStableId))
             {
-                newId = "dev-" + Guid.NewGuid().ToString("N").Substring(0, 12);
-            } while (usedIds.Contains(newId));
+                newId = existingStableId;
+            }
+            else
+            {
+                var usedIds = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    if (DeviceBindings[i] != null && !string.IsNullOrEmpty(DeviceBindings[i].DeviceId))
+                        usedIds.Add(DeviceBindings[i].DeviceId);
+                }
+                foreach (var kv in _knownDeviceIds)
+                {
+                    if (!string.IsNullOrEmpty(kv.Value))
+                        usedIds.Add(kv.Value);
+                }
+                do
+                {
+                    newId = "dev-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+                } while (usedIds.Contains(newId));
+                _knownDeviceIds[trimmed] = newId;
+            }
             var created = new DeviceBindingEntry
             {
                 DeviceId = newId,
@@ -437,6 +469,13 @@ namespace InspectionWidget.Config
             string trimmed = deviceName.Trim();
             if (string.IsNullOrEmpty(quickLinkId) && string.IsNullOrEmpty(credentialId))
             {
+                // 解绑时保留已知稳定 DeviceId，防止后续重绑换发新 ID
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    DeviceBindingEntry b = DeviceBindings[i];
+                    if (b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(b.DeviceId))
+                        _knownDeviceIds[trimmed] = b.DeviceId;
+                }
                 DeviceBindings.RemoveAll(delegate(DeviceBindingEntry b)
                 {
                     return b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase);

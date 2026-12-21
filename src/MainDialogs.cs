@@ -354,7 +354,14 @@ namespace InspectionWidget
         private readonly string _rootPath;
         private readonly System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord> _records;
         private readonly InspectionWidget.Storage.OwnedFileVerifier _verifier;
+        private readonly InspectionWidget.Storage.CaptureTransactionStore _txStore;
         private readonly System.DateTime _date;
+        private readonly double _scaleFactor;
+        private Timer _pathDebounceTimer;
+        private bool _pathValid = true;
+        private bool _hasExportableItems;
+        private string _baseSummaryText;
+        private Color _baseSummaryColor;
 
         public string SelectedOutputPath
         {
@@ -367,13 +374,27 @@ namespace InspectionWidget
             InspectionWidget.Storage.OwnedFileVerifier verifier,
             System.DateTime date,
             string defaultOutputPath)
+            : this(rootPath, records, verifier, null, date, defaultOutputPath, 1.0)
+        {
+        }
+
+        public DailyZipPreviewDialog(
+            string rootPath,
+            System.Collections.Generic.IEnumerable<InspectionWidget.Planning.CaptureRecord> records,
+            InspectionWidget.Storage.OwnedFileVerifier verifier,
+            InspectionWidget.Storage.CaptureTransactionStore txStore,
+            System.DateTime date,
+            string defaultOutputPath,
+            double scaleFactor)
         {
             _rootPath = rootPath;
             _records = records != null
                 ? new System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord>(records)
                 : new System.Collections.Generic.List<InspectionWidget.Planning.CaptureRecord>();
             _verifier = verifier;
+            _txStore = txStore;
             _date = date;
+            _scaleFactor = scaleFactor > 0 ? scaleFactor : 1.0;
 
             Text = "打包今日截图 ZIP 预览";
             StartPosition = FormStartPosition.CenterParent;
@@ -433,7 +454,7 @@ namespace InspectionWidget
             };
             var browseBtn = UiTheme.SecondaryButton("浏览…");
             browseBtn.Location = new Point(438, 73);
-            DialogCardHelper.FitButton(browseBtn, 1.0);
+            DialogCardHelper.FitButton(browseBtn, _scaleFactor);
             browseBtn.Click += delegate
             {
                 using (var sfd = new SaveFileDialog())
@@ -478,12 +499,12 @@ namespace InspectionWidget
             _exportButton = UiTheme.PrimaryButton("开始打包");
             _exportButton.Margin = new Padding(0);
             _exportButton.DialogResult = DialogResult.OK;
-            DialogCardHelper.FitButton(_exportButton, 1.0);
+            DialogCardHelper.FitButton(_exportButton, _scaleFactor);
 
             var cancel = UiTheme.SecondaryButton("取消");
             cancel.Margin = new Padding(0, 0, 8, 0);
             cancel.DialogResult = DialogResult.Cancel;
-            DialogCardHelper.FitButton(cancel, 1.0);
+            DialogCardHelper.FitButton(cancel, _scaleFactor);
 
             buttons.Controls.Add(_exportButton);
             buttons.Controls.Add(cancel);
@@ -492,8 +513,29 @@ namespace InspectionWidget
             AcceptButton = _exportButton;
             CancelButton = cancel;
 
-            _outputPathBox.TextChanged += delegate { RefreshPreview(); };
+            _pathDebounceTimer = new Timer { Interval = 180 };
+            _pathDebounceTimer.Tick += delegate
+            {
+                _pathDebounceTimer.Stop();
+                ValidateOutputPathOnly();
+            };
+            _outputPathBox.TextChanged += delegate
+            {
+                _pathDebounceTimer.Stop();
+                _pathDebounceTimer.Start();
+            };
             RefreshPreview();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _pathDebounceTimer != null)
+            {
+                _pathDebounceTimer.Stop();
+                _pathDebounceTimer.Dispose();
+                _pathDebounceTimer = null;
+            }
+            base.Dispose(disposing);
         }
 
         private System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry> _selectedManifest =
@@ -504,24 +546,48 @@ namespace InspectionWidget
             get { return new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>(_selectedManifest); }
         }
 
+        /// <summary>P1-03：修改输出路径仅做轻量路径合法性校验（防抖），不重扫记录集合。</summary>
+        private void ValidateOutputPathOnly()
+        {
+            string pathErr;
+            _pathValid = InspectionWidget.Storage.DailyZipExporter.ValidateOutputPath(
+                _rootPath, _outputPathBox.Text.Trim(), out pathErr);
+            if (!_pathValid)
+            {
+                _summaryLabel.Text = "输出路径不可用：" + pathErr;
+                _summaryLabel.ForeColor = UiTheme.ErrorColor;
+            }
+            else if (!string.IsNullOrEmpty(_baseSummaryText))
+            {
+                _summaryLabel.Text = _baseSummaryText;
+                _summaryLabel.ForeColor = _baseSummaryColor;
+            }
+            _exportButton.Enabled = _pathValid && _hasExportableItems;
+        }
+
         private void RefreshPreview()
         {
             var preview = InspectionWidget.Storage.DailyZipExporter.PreviewExport(
-                _rootPath, _records, _verifier, _date, _outputPathBox.Text.Trim());
+                _rootPath, _records, _verifier, _txStore, _date, _outputPathBox.Text.Trim());
             _selectedManifest = preview.Manifest != null
                 ? new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>(preview.Manifest)
                 : new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>();
+            _hasExportableItems = _selectedManifest.Count > 0;
             var sb = new System.Text.StringBuilder();
             if (!string.IsNullOrEmpty(preview.Error))
             {
-                _summaryLabel.Text = "不可打包：" + preview.Error;
-                _summaryLabel.ForeColor = UiTheme.ErrorColor;
+                _baseSummaryText = "不可打包：" + preview.Error;
+                _baseSummaryColor = UiTheme.ErrorColor;
+                _pathValid = false;
             }
             else
             {
-                _summaryLabel.Text = "将纳入 " + preview.Included.Count + " 张已核验截图，排除 " + preview.Excluded.Count + " 项。";
-                _summaryLabel.ForeColor = UiTheme.SuccessColor;
+                _baseSummaryText = "将纳入 " + preview.Included.Count + " 张已核验截图，排除 " + preview.Excluded.Count + " 项。";
+                _baseSummaryColor = UiTheme.SuccessColor;
+                _pathValid = true;
             }
+            _summaryLabel.Text = _baseSummaryText;
+            _summaryLabel.ForeColor = _baseSummaryColor;
             for (int i = 0; i < preview.Included.Count; i++)
             {
                 var item = preview.Included[i];

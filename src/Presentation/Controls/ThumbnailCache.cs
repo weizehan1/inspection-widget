@@ -28,6 +28,7 @@ namespace InspectionWidget.Presentation.Controls
         private readonly Dictionary<string, CacheEntry> _map = new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly LinkedList<CacheEntry> _lru = new LinkedList<CacheEntry>();
         private long _totalBytes;
+        private int _clearGeneration;
         private bool _disposed;
 
         public int Count
@@ -129,6 +130,7 @@ namespace InspectionWidget.Presentation.Controls
         {
             lock (_gate)
             {
+                Interlocked.Increment(ref _clearGeneration);
                 foreach (var kv in _map)
                     kv.Value.Bitmap.Dispose();
                 _map.Clear();
@@ -168,15 +170,28 @@ namespace InspectionWidget.Presentation.Controls
         {
             if (string.IsNullOrWhiteSpace(filePath) || onReady == null)
                 return;
+            int requestGen;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                requestGen = _clearGeneration;
+            }
             Bitmap cached;
             if (TryGetClone(cacheKey, out cached))
             {
+                bool stale;
+                lock (_gate) { stale = _disposed || requestGen != _clearGeneration; }
+                if (stale) { cached.Dispose(); return; }
                 onReady(cacheKey, cached);
                 return;
             }
             ThreadPool.QueueUserWorkItem(delegate
             {
-                if (_disposed) return;
+                lock (_gate)
+                {
+                    if (_disposed || requestGen != _clearGeneration)
+                        return;
+                }
                 Bitmap thumb = null;
                 try
                 {
@@ -187,8 +202,46 @@ namespace InspectionWidget.Presentation.Controls
                     thumb = null;
                 }
                 if (thumb == null) return;
-                Put(cacheKey, thumb);
+                // P2-02：拦截清空缓存/切换隐私模式前发起的在途解码，绝不回填缓存或回调 UI
+                lock (_gate)
+                {
+                    if (_disposed || requestGen != _clearGeneration)
+                    {
+                        thumb.Dispose();
+                        return;
+                    }
+                    long bytes = EstimateBitmapBytes(thumb);
+                    CacheEntry existing;
+                    if (_map.TryGetValue(cacheKey, out existing))
+                    {
+                        _lru.Remove(existing.Node);
+                        _totalBytes -= existing.EstimatedBytes;
+                        existing.Bitmap.Dispose();
+                        existing.Bitmap = thumb;
+                        existing.EstimatedBytes = bytes;
+                        _lru.AddFirst(existing.Node);
+                        _totalBytes += bytes;
+                    }
+                    else
+                    {
+                        var entry = new CacheEntry
+                        {
+                            Key = cacheKey,
+                            Bitmap = thumb,
+                            EstimatedBytes = bytes
+                        };
+                        entry.Node = _lru.AddFirst(entry);
+                        _map[cacheKey] = entry;
+                        _totalBytes += bytes;
+                    }
+                    EvictIfNeededLocked();
+                }
                 Bitmap copy;
+                lock (_gate)
+                {
+                    if (_disposed || requestGen != _clearGeneration)
+                        return;
+                }
                 if (TryGetClone(cacheKey, out copy))
                 {
                     try { onReady(cacheKey, copy); }

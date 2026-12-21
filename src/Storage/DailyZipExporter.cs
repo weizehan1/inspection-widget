@@ -101,11 +101,13 @@ namespace InspectionWidget.Storage
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                 string rootFinal;
                 string rootFinalErr;
-                if (PlatformFileIdentityInspector.TryResolveDirectoryFinalPath(rootFull, out rootFinal, out rootFinalErr)
-                    && !string.IsNullOrEmpty(rootFinal))
+                if (!PlatformFileIdentityInspector.TryResolveDirectoryFinalPath(rootFull, out rootFinal, out rootFinalErr)
+                    || string.IsNullOrEmpty(rootFinal))
                 {
-                    rootFull = rootFinal.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    error = "无法解析截图根目录最终规范路径：" + (rootFinalErr ?? "返回空路径");
+                    return false;
                 }
+                rootFull = rootFinal.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
                 string outFull = PlatformFileIdentityInspector.StripExtendedLengthPrefix(Path.GetFullPath(outputZipPath));
                 if (!outFull.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
@@ -173,6 +175,17 @@ namespace InspectionWidget.Storage
             DateTime date,
             string outputZipPath)
         {
+            return PreviewExport(rootPath, records, verifier, null, date, outputZipPath);
+        }
+
+        public static DailyZipPreview PreviewExport(
+            string rootPath,
+            IEnumerable<CaptureRecord> records,
+            OwnedFileVerifier verifier,
+            CaptureTransactionStore txStore,
+            DateTime date,
+            string outputZipPath)
+        {
             var preview = new DailyZipPreview { OutputZipPath = outputZipPath };
             try
             {
@@ -198,7 +211,7 @@ namespace InspectionWidget.Storage
                     {
                         if (rec == null) continue;
                         string label = rec.RelativePath ?? rec.DeviceName ?? "(未知)";
-                        string exclusionReason = ClassifyExclusion(rec, rootPath, verifier, date);
+                        string exclusionReason = ClassifyExclusion(rec, rootPath, verifier, txStore, date);
                         if (exclusionReason != null)
                         {
                             preview.Excluded.Add(new DailyZipPreviewItem
@@ -355,9 +368,12 @@ namespace InspectionWidget.Storage
                 CaptureDirectoryLock dirLock;
                 string lockErr;
                 string metaDir = txStore != null ? Path.GetDirectoryName(txStore.JournalPath) : null;
-                bool lockOk = !string.IsNullOrEmpty(metaDir)
-                    ? CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr)
-                    : CaptureDirectoryLock.TryAcquire(rootPath, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr);
+                string progressDir = txStore != null ? txStore.SharedProgressLockDirectory : null;
+                bool lockOk = CaptureDirectoryLock.TryAcquireAll(
+                    new[] { rootPath, metaDir, progressDir },
+                    CaptureDirectoryLock.DefaultTimeout,
+                    out dirLock,
+                    out lockErr);
                 if (!lockOk)
                 {
                     result.Error = lockErr;
@@ -845,11 +861,17 @@ namespace InspectionWidget.Storage
             }
         }
 
-        private static string ClassifyExclusion(CaptureRecord rec, string rootPath, OwnedFileVerifier verifier, DateTime date)
+        private static string ClassifyExclusion(CaptureRecord rec, string rootPath, OwnedFileVerifier verifier, CaptureTransactionStore txStore, DateTime date)
         {
             if (rec.Status == CaptureRecordStatus.Replaced) return "已被重截替换的历史版本";
             if (rec.Status == CaptureRecordStatus.Withdrawn) return "已撤回（备份区内）";
             if (rec.Status == CaptureRecordStatus.NeedsReview) return "待人工核对的冻结项";
+            if (txStore != null)
+            {
+                string freezeErr;
+                if (txStore.IsFrozenFor(rootPath, rec.RelativePath, rec.CaptureId, out freezeErr))
+                    return string.IsNullOrEmpty(freezeErr) ? "待人工核对的冻结项" : ("冻结待核对：" + freezeErr);
+            }
             if (rec.IsStaged || rec.Status == CaptureRecordStatus.Staged) return "暂存目录文件";
             if (rec.Ownership != CaptureOwnershipKind.Owned) return "归属未确认或外来文件";
             if (!IsAllowedExportRelativePath(rec.RelativePath)) return "不在允许导出范围（非受管 PNG 或敏感文件）";

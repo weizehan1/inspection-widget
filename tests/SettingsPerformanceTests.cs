@@ -121,6 +121,27 @@ namespace InspectionWidget.Tests
                 Assert.Equal("A", snap.DeviceNames[0]);
                 Assert.Equal("rev-1", snap.SavedRevision);
             });
+
+            TestRunner.Run("性能：1000台设备绑定/草稿冻结资源有界且无 O(n^2) 退化", () =>
+            {
+                var cfg = AppConfig.CreateDefault();
+                cfg.Devices = new List<string>(1000);
+                for (int i = 0; i < 1000; i++)
+                    cfg.Devices.Add("NODE-" + (i + 1).ToString("D4"));
+                cfg.EnsureStableIds();
+
+                var sw = Stopwatch.StartNew();
+                var draft = SettingsDraft.FromConfig(cfg, "rev-1000");
+                SettingsSaveSnapshot snap = SettingsPresenter.FreezeSnapshot(draft, null);
+                sw.Stop();
+                Assert.Equal(1000, snap.DeviceNames.Count);
+                Assert.True(sw.ElapsedMilliseconds <= 500, "1000台草稿冻结耗时过长：" + sw.ElapsedMilliseconds + "ms");
+
+                var preview = InspectionWidget.Storage.DailyZipExporter.PreviewExport(
+                    null, new List<InspectionWidget.Planning.CaptureRecord>(), null, DateTime.Today, null);
+                Assert.False(preview.CanExport);
+                Assert.Equal(0, preview.Included.Count);
+            });
         }
     }
 }

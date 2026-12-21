@@ -178,9 +178,120 @@ namespace InspectionWidget.Planning
             return null;
         }
 
+        public Dictionary<string, string> ExportDeviceIds()
+        {
+            var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                string name = _devices[i];
+                copy[name] = GetOrCreateDeviceId(name);
+            }
+            foreach (var kv in _deviceIds)
+            {
+                if (!copy.ContainsKey(kv.Key))
+                    copy[kv.Key] = kv.Value;
+            }
+            return copy;
+        }
+
+        /// <summary>创建当前计划的独立内存副本（供锁内事务先改副本、写盘成功后再原子发布）。</summary>
+        public InspectionPlan Clone()
+        {
+            var copy = new InspectionPlan(_clock, _devices);
+            copy.ApplyAuthoritativeSnapshot(CreateSnapshot());
+            return copy;
+        }
+
         /// <summary>
-        /// 统一设备 ID 权威源（P0-03）：若配置中已存在设备绑定 ID，直接沿用该稳定 ID，
-        /// 消除 SettingsDraft 与 InspectionPlan 各自生成不同 GUID 导致的引用失配。
+        /// 原子应用已落盘的权威进度快照（P0-04）：
+        /// 直接对齐 Date/RoundId/Devices/Visited/SavedPaths/Records/Revision/LastOperationId，
+        /// 绝不二次自增 Revision！
+        /// </summary>
+        public void ApplyAuthoritativeSnapshot(InspectionProgressSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            _date = snapshot.Date == default(DateTime) ? _clock.Now.Date : snapshot.Date.Date;
+            if (!string.IsNullOrWhiteSpace(snapshot.RoundId))
+                _roundId = snapshot.RoundId;
+            _devices.Clear();
+            if (snapshot.Devices != null)
+                _devices.AddRange(NormalizeDevices(snapshot.Devices));
+            _visited.Clear();
+            if (snapshot.VisitedDevices != null)
+            {
+                var deviceSet = new HashSet<string>(_devices, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < snapshot.VisitedDevices.Count; i++)
+                {
+                    string v = snapshot.VisitedDevices[i];
+                    if (!string.IsNullOrWhiteSpace(v) && deviceSet.Contains(v.Trim()))
+                        _visited.Add(v.Trim());
+                }
+            }
+            _savedPaths.Clear();
+            if (snapshot.SavedPaths != null)
+            {
+                var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < snapshot.SavedPaths.Count; i++)
+                {
+                    string p = snapshot.SavedPaths[i];
+                    if (!string.IsNullOrWhiteSpace(p) && seenPaths.Add(p))
+                        _savedPaths.Add(p);
+                }
+            }
+            _deviceIds.Clear();
+            if (snapshot.DeviceIds != null)
+            {
+                foreach (var kv in snapshot.DeviceIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        _deviceIds[kv.Key.Trim()] = kv.Value;
+                }
+            }
+            for (int i = 0; i < _devices.Count; i++)
+                GetOrCreateDeviceId(_devices[i]);
+            _captureRecords.Clear();
+            _latestCaptureByDevice.Clear();
+            if (snapshot.CaptureRecords != null)
+            {
+                for (int i = 0; i < snapshot.CaptureRecords.Count; i++)
+                {
+                    CaptureRecord r = snapshot.CaptureRecords[i];
+                    if (r == null) continue;
+                    _captureRecords.Add(r.Clone());
+                    if ((r.Status == CaptureRecordStatus.Active || r.Status == CaptureRecordStatus.Staged)
+                        && !string.IsNullOrWhiteSpace(r.DeviceId))
+                    {
+                        _latestCaptureByDevice[r.DeviceId] = r.CaptureId;
+                    }
+                }
+            }
+            if (snapshot.LatestCaptureByDevice != null)
+            {
+                foreach (var kv in snapshot.LatestCaptureByDevice)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        _latestCaptureByDevice[kv.Key] = kv.Value;
+                }
+            }
+            _legacyExternalPaths.Clear();
+            if (snapshot.LegacyExternalPaths != null)
+            {
+                for (int i = 0; i < snapshot.LegacyExternalPaths.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(snapshot.LegacyExternalPaths[i]))
+                        _legacyExternalPaths.Add(snapshot.LegacyExternalPaths[i]);
+                }
+            }
+            _revision = Math.Max(0, snapshot.Revision);
+            _lastOperationId = snapshot.LastOperationId;
+            _completionPrompted = snapshot.CompletionPrompted;
+            _completionPending = snapshot.CompletionPending && !snapshot.CompletionPrompted && IsComplete;
+        }
+
+        /// <summary>
+        /// 统一设备 ID 权威源（P0-03）：
+        /// - 若该设备已有既有截图记录（归属账本绑定旧 DeviceId），严禁换发新 ID，反向把绑定条目对齐到既有稳定 ID；
+        /// - 仅当尚无任何记录引用旧 ID 时，才沿用配置绑定的稳定 DeviceId。
         /// </summary>
         public void SyncDeviceIdsFromBindings(IEnumerable<DeviceBindingEntry> bindings)
         {
@@ -197,18 +308,24 @@ namespace InspectionWidget.Planning
                 }
                 else if (!string.Equals(existingId, b.DeviceId, StringComparison.Ordinal))
                 {
-                    // 以配置稳定 DeviceId 为唯一权威并同步历史记录引用
-                    _deviceIds[key] = b.DeviceId;
+                    bool referencedByRecords = false;
                     for (int i = 0; i < _captureRecords.Count; i++)
                     {
-                        if (string.Equals(_captureRecords[i].DeviceId, existingId, StringComparison.Ordinal))
-                            _captureRecords[i].DeviceId = b.DeviceId;
+                        if (_captureRecords[i] != null
+                            && string.Equals(_captureRecords[i].DeviceId, existingId, StringComparison.Ordinal))
+                        {
+                            referencedByRecords = true;
+                            break;
+                        }
                     }
-                    string latestCap;
-                    if (_latestCaptureByDevice.TryGetValue(existingId, out latestCap))
+                    if (referencedByRecords)
                     {
-                        _latestCaptureByDevice.Remove(existingId);
-                        _latestCaptureByDevice[b.DeviceId] = latestCap;
+                        // 保护受保护归属账本：不改写已有记录 DeviceId，改为让绑定继承既有稳定 ID
+                        b.DeviceId = existingId;
+                    }
+                    else
+                    {
+                        _deviceIds[key] = b.DeviceId;
                     }
                 }
             }

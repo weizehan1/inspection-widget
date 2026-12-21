@@ -660,7 +660,7 @@ namespace InspectionWidget.Tests
                     var cfg = AppConfig.CreateDefault();
                     var store = new ConfigStore(paths, delegate(string d)
                     {
-                        System.Threading.Thread.Sleep(600);
+                        System.Threading.Thread.Sleep(2000);
                         return true;
                     });
                     store.Save(cfg);

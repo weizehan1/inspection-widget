@@ -62,6 +62,12 @@ namespace InspectionWidget.Planning
         /// <summary>可选：图片落位前预检进度 JSON 序列化大小是否 ≤ 1 MiB。</summary>
         public Func<CaptureRecord, string> PreflightProgressSizeCheck { get; set; }
 
+        /// <summary>推荐：图片落位前使用完整最终进度快照结构预检 JSON 序列化大小（含最终路径、勾选、最新映射与操作号）。</summary>
+        public Func<CaptureRecord, string, bool, DateTime, string, string> PreflightFullSnapshotCheck { get; set; }
+
+        /// <summary>当前关联的截图根目录（用于在重载记录时精确叠加持久化冻结清单）。</summary>
+        public string ActiveRootPath { get; set; }
+
         public CaptureCoordinator(CaptureTransactionStore txStore, IClock clock)
         {
             _txStore = txStore;
@@ -105,6 +111,55 @@ namespace InspectionWidget.Planning
                 }
             }
             _revision = maxRev;
+            OverlayPersistentFrozenItems();
+        }
+
+        private void OverlayPersistentFrozenItems()
+        {
+            if (_txStore == null || _records.Count == 0)
+                return;
+            string freezeErr;
+            List<CaptureFrozenItem> frozen = _txStore.GetFrozenItems(out freezeErr);
+            if (frozen == null || frozen.Count == 0)
+                return;
+
+            string activeNormRoot = !string.IsNullOrWhiteSpace(ActiveRootPath)
+                ? CaptureDirectoryLock.NormalizeScopeKey(ActiveRootPath)
+                : null;
+            StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            for (int i = 0; i < _records.Count; i++)
+            {
+                CaptureRecord rec = _records[i];
+                if (rec == null) continue;
+                string recRel = (rec.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+                for (int j = 0; j < frozen.Count; j++)
+                {
+                    CaptureFrozenItem f = frozen[j];
+                    if (f == null) continue;
+                    if (!string.IsNullOrEmpty(activeNormRoot)
+                        && !string.IsNullOrWhiteSpace(f.RootPath)
+                        && !string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), activeNormRoot, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    string fRel = (f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+                    bool matchRel = !string.IsNullOrEmpty(recRel)
+                        && !string.IsNullOrEmpty(fRel)
+                        && string.Equals(recRel, fRel, cmp);
+                    bool matchId = !string.IsNullOrEmpty(rec.CaptureId)
+                        && (string.Equals(f.CaptureId, rec.CaptureId, StringComparison.Ordinal)
+                            || string.Equals(f.PreviousCaptureId, rec.CaptureId, StringComparison.Ordinal));
+                    if (matchRel || matchId)
+                    {
+                        rec.Status = CaptureRecordStatus.NeedsReview;
+                        rec.Ownership = CaptureOwnershipKind.Tampered;
+                        break;
+                    }
+                }
+            }
         }
 
         public List<CaptureRecord> ExportRecords()
@@ -133,6 +188,8 @@ namespace InspectionWidget.Planning
         public List<string> RunRecoveryOnStartup(string rootPath = null)
         {
             var warnings = new List<string>();
+            if (!string.IsNullOrWhiteSpace(rootPath))
+                ActiveRootPath = rootPath;
             if (_txStore == null) return warnings;
             List<CaptureTxJournalEntry> frozen = string.IsNullOrWhiteSpace(rootPath)
                 ? _txStore.RecoverPendingTransactions(out warnings)
@@ -191,6 +248,9 @@ namespace InspectionWidget.Planning
             Func<CaptureRecord, bool> persistProgress)
         {
             string captureId = "cap-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            string opId = "op-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            if (!string.IsNullOrWhiteSpace(rootPath))
+                ActiveRootPath = rootPath;
             CaptureRecord record = null;
             int nextRev = _revision + 1;
             var archivedIds = new List<KeyValuePair<CaptureRecord, CaptureRecordStatus>>();
@@ -215,17 +275,17 @@ namespace InspectionWidget.Planning
                 },
                 delegate(string rel, long len, string sha)
                 {
-                    if (PreflightProgressSizeCheck == null) return null;
+                    if (PreflightFullSnapshotCheck == null && PreflightProgressSizeCheck == null) return null;
                     var probe = new CaptureRecord
                     {
                         CaptureId = captureId,
                         DeviceId = deviceId ?? string.Empty,
                         DeviceName = deviceName ?? string.Empty,
                         RoundId = roundId ?? string.Empty,
-                        OperationId = "op-preflight",
+                        OperationId = opId,
                         RelativePath = rel,
                         IsStaged = isStaged,
-                        FileIdentity = "00000000:0000000000000000",
+                        FileIdentity = "ffffffff:ffffffffffffffff",
                         Sha256Hex = sha,
                         LengthBytes = len,
                         CapturedUtc = _clock.Now.ToUniversalTime(),
@@ -233,6 +293,8 @@ namespace InspectionWidget.Planning
                         Status = isStaged ? CaptureRecordStatus.Staged : CaptureRecordStatus.Active,
                         Ownership = CaptureOwnershipKind.Owned
                     };
+                    if (PreflightFullSnapshotCheck != null)
+                        return PreflightFullSnapshotCheck(probe, rootPath, false, date, roundId);
                     return PreflightProgressSizeCheck(probe);
                 },
                 delegate(string rel, string sha, long len, string fileIdentity)
@@ -243,7 +305,7 @@ namespace InspectionWidget.Planning
                         DeviceId = deviceId ?? string.Empty,
                         DeviceName = deviceName ?? string.Empty,
                         RoundId = roundId ?? string.Empty,
-                        OperationId = "op-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                        OperationId = opId,
                         RelativePath = rel,
                         IsStaged = isStaged,
                         FileIdentity = fileIdentity,
@@ -324,6 +386,9 @@ namespace InspectionWidget.Planning
             }
 
             string newCaptureId = "cap-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            string opId = "recap-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            if (!string.IsNullOrWhiteSpace(rootPath))
+                ActiveRootPath = rootPath;
             int expectedRev = target.Revision;
             int nextRev = expectedRev + 1;
             CaptureRecord updated = null;
@@ -370,7 +435,7 @@ namespace InspectionWidget.Planning
                     updated = live.Clone();
                     updated.CaptureId = newCaptureId;
                     updated.PreviousCaptureId = live.CaptureId;
-                    updated.OperationId = "recap-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    updated.OperationId = opId;
                     updated.CapturedUtc = _clock.Now.ToUniversalTime();
                     updated.Revision = nextRev;
                     updated.Status = CaptureRecordStatus.Active;
@@ -379,12 +444,14 @@ namespace InspectionWidget.Planning
                 },
                 delegate(string rel, long len, string sha)
                 {
-                    if (PreflightProgressSizeCheck == null || updated == null) return null;
+                    if ((PreflightFullSnapshotCheck == null && PreflightProgressSizeCheck == null) || updated == null) return null;
                     var probe = updated.Clone();
                     probe.RelativePath = rel;
                     probe.LengthBytes = len;
                     probe.Sha256Hex = sha;
-                    probe.FileIdentity = "00000000:0000000000000000";
+                    probe.FileIdentity = "ffffffff:ffffffffffffffff";
+                    if (PreflightFullSnapshotCheck != null)
+                        return PreflightFullSnapshotCheck(probe, rootPath, true, date, updated.RoundId);
                     return PreflightProgressSizeCheck(probe);
                 },
                 delegate(string rel, string sha, long len, string fileIdentity)
@@ -702,6 +769,7 @@ namespace InspectionWidget.Planning
         private bool TryReloadExternalState(out string error)
         {
             error = null;
+            DateTime today = _clock.Now.Date;
             ExternalStateLoadDelegate strict = StrictExternalStateLoader;
             if (strict != null)
             {
@@ -713,7 +781,20 @@ namespace InspectionWidget.Planning
                     return false;
                 }
                 if (snap != null)
+                {
+                    if (snap.Date != default(DateTime) && snap.Date.Date < today)
+                    {
+                        // P0-02：跨日后绝不把昨日记录重载回今日协调器！
+                        _records.Clear();
+                        return true;
+                    }
+                    if (snap.Date != default(DateTime) && snap.Date.Date > today)
+                    {
+                        error = "巡检进度日期（" + snap.Date.ToString("yyyy-MM-dd") + "）晚于当前系统日期，已拒绝覆盖。";
+                        return false;
+                    }
                     LoadRecords(snap.CaptureRecords, snap.Revision);
+                }
                 return true;
             }
             Func<InspectionProgressSnapshot> loader = ExternalStateLoader;
@@ -721,7 +802,19 @@ namespace InspectionWidget.Planning
             {
                 InspectionProgressSnapshot snap = loader();
                 if (snap != null)
+                {
+                    if (snap.Date != default(DateTime) && snap.Date.Date < today)
+                    {
+                        _records.Clear();
+                        return true;
+                    }
+                    if (snap.Date != default(DateTime) && snap.Date.Date > today)
+                    {
+                        error = "巡检进度日期晚于当前系统日期，已拒绝覆盖。";
+                        return false;
+                    }
                     LoadRecords(snap.CaptureRecords, snap.Revision);
+                }
             }
             return true;
         }

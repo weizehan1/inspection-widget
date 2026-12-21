@@ -96,6 +96,60 @@ namespace InspectionWidget.Storage
             uint cchFilePath,
             uint dwFlags);
 
+        [DllImport("libc", EntryPoint = "realpath", SetLastError = true)]
+        private static extern IntPtr PosixRealPath(byte[] pathUtf8, IntPtr resolvedPath);
+
+        [DllImport("libc", EntryPoint = "free")]
+        private static extern void PosixFree(IntPtr ptr);
+
+        private static bool TryPosixRealPath(string path, out string finalPath, out string error)
+        {
+            finalPath = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                error = "路径为空。";
+                return false;
+            }
+            byte[] utf8 = Encoding.UTF8.GetBytes(path + "\0");
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                ptr = PosixRealPath(utf8, IntPtr.Zero);
+                if (ptr == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    error = "无法解析 POSIX 规范路径（errno=" + err + "），已安全拒绝。";
+                    return false;
+                }
+                int len = 0;
+                while (Marshal.ReadByte(ptr, len) != 0)
+                    len++;
+                var buf = new byte[len];
+                if (len > 0)
+                    Marshal.Copy(ptr, buf, 0, len);
+                finalPath = Encoding.UTF8.GetString(buf);
+                if (string.IsNullOrWhiteSpace(finalPath))
+                {
+                    error = "解析的 POSIX 规范路径为空，已安全拒绝。";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "解析 POSIX 规范路径异常：" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    try { PosixFree(ptr); } catch { }
+                }
+            }
+        }
+
         private const uint ERROR_FILE_NOT_FOUND = 2;
         private const uint ERROR_PATH_NOT_FOUND = 3;
 
@@ -224,6 +278,14 @@ namespace InspectionWidget.Storage
                         error = "检测到符号链接，已拒绝操作。";
                         return false;
                     }
+                    string realPath;
+                    string rpErr;
+                    if (!TryPosixRealPath(canonical, out realPath, out rpErr))
+                    {
+                        error = rpErr;
+                        return false;
+                    }
+                    canonical = realPath;
                 }
                 identity = new FileHandleIdentity
                 {
@@ -290,10 +352,17 @@ namespace InspectionWidget.Storage
                     error = "检测到符号链接，已拒绝操作。";
                     return false;
                 }
-                var fi = new FileInfo(path);
+                string realPath;
+                string rpErr;
+                if (!TryPosixRealPath(Path.GetFullPath(path), out realPath, out rpErr))
+                {
+                    error = rpErr;
+                    return false;
+                }
+                var fi = new FileInfo(realPath);
                 identity = new FileHandleIdentity
                 {
-                    FinalPath = Path.GetFullPath(path),
+                    FinalPath = realPath,
                     VolumeSerialNumber = 0,
                     FileIndex = 0,
                     NumberOfLinks = 1,
@@ -437,8 +506,36 @@ namespace InspectionWidget.Storage
                         return true;
                     }
                 }
-                finalPath = full;
-                return true;
+                if (!Directory.Exists(full) && !File.Exists(full))
+                {
+                    // 目录尚不存在时，向上寻找最近已存在祖先并用 realpath 解析（阻断父级符号链接别名）
+                    string existing = full;
+                    var tailParts = new System.Collections.Generic.List<string>();
+                    while (!string.IsNullOrEmpty(existing) && !Directory.Exists(existing) && !File.Exists(existing))
+                    {
+                        string name = Path.GetFileName(existing);
+                        string parent = Path.GetDirectoryName(existing);
+                        if (string.IsNullOrEmpty(parent) || string.Equals(parent, existing, StringComparison.Ordinal))
+                            break;
+                        if (!string.IsNullOrEmpty(name))
+                            tailParts.Add(name);
+                        existing = parent;
+                    }
+                    if (!Directory.Exists(existing) && !File.Exists(existing))
+                    {
+                        error = "无法定位已存在的父目录以解析规范路径：" + full;
+                        return false;
+                    }
+                    string resolvedBase;
+                    if (!TryPosixRealPath(existing, out resolvedBase, out error))
+                        return false;
+                    string combined = resolvedBase;
+                    for (int i = tailParts.Count - 1; i >= 0; i--)
+                        combined = Path.Combine(combined, tailParts[i]);
+                    finalPath = StripExtendedLengthPrefix(Path.GetFullPath(combined));
+                    return true;
+                }
+                return TryPosixRealPath(full, out finalPath, out error);
             }
             catch (Exception ex)
             {
@@ -464,11 +561,20 @@ namespace InspectionWidget.Storage
             StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            string root = StripExtendedLengthPrefix(Path.GetFullPath(rootNormalized))
+            string rootRaw = StripExtendedLengthPrefix(Path.GetFullPath(rootNormalized))
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string cand = StripExtendedLengthPrefix(Path.GetFullPath(candidatePath));
-            string prefix = root + Path.DirectorySeparatorChar;
-            return cand.StartsWith(prefix, cmp);
+            string candRaw = StripExtendedLengthPrefix(Path.GetFullPath(candidatePath));
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+            {
+                string rootFinal, rootErr;
+                if (TryResolveDirectoryFinalPath(rootRaw, out rootFinal, out rootErr) && !string.IsNullOrEmpty(rootFinal))
+                    rootRaw = rootFinal.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string candFinal, candErr;
+                if (TryResolveDirectoryFinalPath(candRaw, out candFinal, out candErr) && !string.IsNullOrEmpty(candFinal))
+                    candRaw = candFinal;
+            }
+            string prefix = rootRaw + Path.DirectorySeparatorChar;
+            return candRaw.StartsWith(prefix, cmp);
         }
     }
 }

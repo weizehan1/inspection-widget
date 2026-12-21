@@ -41,6 +41,9 @@ namespace InspectionWidget.Storage
 
         public TimeSpan LockTimeout { get; set; }
 
+        /// <summary>可选：共享 progress.json 所在目录；设置后所有事务锁一并锁定该目录（固定字典序），确保多根共用 progress.json 互斥。</summary>
+        public string SharedProgressLockDirectory { get; set; }
+
         /// <summary>测试故障注入点：阶段名为 after-temp / after-prepared / after-replace / after-image-applied / after-ownership / after-progress / after-move。</summary>
         public Action<string> FaultInjector { get; set; }
 
@@ -506,8 +509,12 @@ namespace InspectionWidget.Storage
                             TryDeleteQuietly(tmpPath);
                             entry.Phase = CaptureTxPhase.RolledBack;
                             entry.UpdatedUtc = _clock.Now.ToUniversalTime();
-                            string ign;
-                            _journal.TryUpsert(entry, out ign);
+                            string rbErr;
+                            if (!_journal.TryUpsert(entry, out rbErr))
+                            {
+                                entry.Phase = CaptureTxPhase.NeedsReview;
+                                TryFreezeEntry(entry, "回滚日志写入失败：" + rbErr);
+                            }
                         }
                     }
                     else if (entry.Phase != CaptureTxPhase.Committed)
@@ -535,7 +542,7 @@ namespace InspectionWidget.Storage
             CaptureDirectoryLock dirLock;
             string lockErr;
             string metaDir = Path.GetDirectoryName(_journal.JournalPath);
-            if (!CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, LockTimeout, out dirLock, out lockErr))
+            if (!CaptureDirectoryLock.TryAcquireAll(new[] { rootPath, metaDir, SharedProgressLockDirectory }, LockTimeout, out dirLock, out lockErr))
             {
                 warnings.Add(lockErr);
                 return new List<CaptureTxJournalEntry>();
@@ -753,8 +760,13 @@ namespace InspectionWidget.Storage
                     {
                         entry.Phase = CaptureTxPhase.RolledBack;
                         entry.UpdatedUtc = _clock.Now.ToUniversalTime();
-                        string ign;
-                        _journal.TryUpsert(entry, out ign);
+                        string rbErr;
+                        if (!_journal.TryUpsert(entry, out rbErr))
+                        {
+                            TryFreezeEntry(entry, "撤回 ACL 失败且回滚日志写入失败：" + rbErr);
+                            error = "无法为撤回备份区设置访问控制，且回滚日志失败：" + rbErr;
+                            return false;
+                        }
                         error = "无法为撤回备份区设置当前用户专属访问控制：" + aclErr;
                         return false;
                     }
@@ -1101,7 +1113,7 @@ namespace InspectionWidget.Storage
             frozen = false;
 
             string metaDir = Path.GetDirectoryName(_journal.JournalPath);
-            if (!CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, LockTimeout, out dirLock, out error))
+            if (!CaptureDirectoryLock.TryAcquireAll(new[] { rootPath, metaDir, SharedProgressLockDirectory }, LockTimeout, out dirLock, out error))
                 return false;
 
             if (dirLock.WasAbandoned)
@@ -1137,7 +1149,11 @@ namespace InspectionWidget.Storage
             string relBackupPath,
             string expectedSha)
         {
-            if (doc == null || doc.Entries == null) return false;
+            if (doc == null) return false;
+            // 优先查独立持久化撤回恢复索引（不受 128 条终态日志滑动窗口裁剪影响）
+            if (CaptureTransactionJournal.HasWithdrawnItem(doc, rootPath, captureId, relPath, relBackupPath, expectedSha))
+                return true;
+            if (doc.Entries == null) return false;
             string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
             string normRel = (relPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
             string normBak = (relBackupPath ?? string.Empty).Replace('\\', '/').TrimStart('/');

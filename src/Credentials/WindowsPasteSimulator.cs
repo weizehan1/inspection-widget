@@ -41,27 +41,32 @@ namespace InspectionWidget.Credentials
 
                 if (enforceGuard)
                 {
-                    if (expectedForegroundHwnd != IntPtr.Zero)
+                    if (expectedForegroundHwnd == IntPtr.Zero)
                     {
-                        IntPtr currentHwnd = ForegroundWindowProvider != null
-                            ? ForegroundWindowProvider()
-                            : NativeMethods.GetForegroundWindow();
-                        if (currentHwnd != expectedForegroundHwnd)
-                        {
-                            error = "前台目标窗口已切换，为防误输凭据已中止自动粘贴。";
-                            return false;
-                        }
+                        error = "未能获取目标前台窗口句柄，为防误输凭据已中止自动粘贴。";
+                        return false;
                     }
-                    if (expectedClipboardSeq != 0)
+                    IntPtr currentHwnd = ForegroundWindowProvider != null
+                        ? ForegroundWindowProvider()
+                        : NativeMethods.GetForegroundWindow();
+                    if (currentHwnd != expectedForegroundHwnd)
                     {
-                        uint currentSeq = ClipboardSequenceProvider != null
-                            ? ClipboardSequenceProvider()
-                            : NativeMethods.GetClipboardSequenceNumber();
-                        if (currentSeq != expectedClipboardSeq)
-                        {
-                            error = "剪贴板内容已被修改，为防粘贴错误内容已中止自动粘贴。";
-                            return false;
-                        }
+                        error = "前台目标窗口已切换，为防误输凭据已中止自动粘贴。";
+                        return false;
+                    }
+
+                    if (expectedClipboardSeq == 0)
+                    {
+                        error = "未能获取剪贴板代次序列号，为防粘贴错误内容已中止自动粘贴。";
+                        return false;
+                    }
+                    uint currentSeq = ClipboardSequenceProvider != null
+                        ? ClipboardSequenceProvider()
+                        : NativeMethods.GetClipboardSequenceNumber();
+                    if (currentSeq != expectedClipboardSeq)
+                    {
+                        error = "剪贴板内容已被修改，为防粘贴错误内容已中止自动粘贴。";
+                        return false;
                     }
                 }
 

@@ -904,6 +904,12 @@ namespace InspectionWidget.Tests
                     env.Form.PrivacyMode = true;
                     Assert.True(strip.PrivacyMode);
                     strip.AdvanceCountdown(4000);
+                    var animSw = System.Diagnostics.Stopwatch.StartNew();
+                    while (strip.Visible && animSw.ElapsedMilliseconds < 600)
+                    {
+                        Application.DoEvents();
+                        System.Threading.Thread.Sleep(15);
+                    }
                     Assert.False(strip.Visible);
                 }
             });

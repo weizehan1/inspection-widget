@@ -258,8 +258,8 @@ namespace InspectionWidget
             Font = UiTheme.BodyFont;
             // 应用档位与系统 DPI 已合并进 _uiScaleFactor，由 UiTheme.ScaleLayout
             // 统一处理；关闭 WinForms 自动 DPI 缩放，避免再乘一次造成二次缩放。
+            // 仅通过 OnDpiChanged 重写接收动态 DPI 变更，避免重复订阅双重放大。
             AutoScaleMode = AutoScaleMode.None;
-            DpiChanged += OnFormDpiChanged;
             ClientSize = new Size(840, 680);
             MinimumSize = new Size(620, 460);
             KeyPreview = true;
@@ -297,25 +297,17 @@ namespace InspectionWidget
             UpdateAllPageLayouts();
         }
 
+        /// <summary>注入运行时已知稳定 DeviceId（如来自 InspectionPlan/progress.json），首次添加绑定时直接沿用。</summary>
+        public void SeedKnownDeviceIds(IDictionary<string, string> knownIds)
+        {
+            if (_draft != null && knownIds != null)
+                _draft.SeedKnownDeviceIds(knownIds);
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             UpdatePageLayout(_groupPanels[_currentGroup]);
-        }
-
-        private void OnFormDpiChanged(object sender, DpiChangedEventArgs e)
-        {
-            if (e.DeviceDpiOld <= 0 || e.DeviceDpiNew <= 0 || e.DeviceDpiOld == e.DeviceDpiNew)
-                return;
-            double ratio = e.DeviceDpiNew / (double)e.DeviceDpiOld;
-            _uiScaleFactor *= ratio;
-            UiTheme.UseFontScale(_uiScaleFactor);
-            UiTheme.ScaleLayout(this, ratio);
-            if (_storagePage != null && !_storagePage.IsDisposed)
-                _storagePage.UpdateMetrics(WindowMetrics.FromScale(_uiScaleFactor));
-            UpdateAllPageLayouts();
-            LayoutCredentialRows();
-            LayoutLinkRows();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -391,13 +383,17 @@ namespace InspectionWidget
             base.OnDpiChanged(e);
             if (e.DeviceDpiOld > 0 && e.DeviceDpiNew > 0 && e.DeviceDpiOld != e.DeviceDpiNew)
             {
-                double factor = e.DeviceDpiNew / (double)e.DeviceDpiOld;
-                UiTheme.ScaleLayout(this, factor);
-                if (_storagePage != null)
-                    _storagePage.UpdateMetrics(WindowMetrics.FromDpi(e.DeviceDpiNew, _draft.UiScalePercent));
+                double ratio = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+                _uiScaleFactor *= ratio;
+                UiTheme.UseFontScale(_uiScaleFactor);
+                UiTheme.ScaleLayout(this, ratio);
+                if (_storagePage != null && !_storagePage.IsDisposed)
+                    _storagePage.UpdateMetrics(WindowMetrics.FromScale(_uiScaleFactor));
                 for (int i = 0; i < _groupPanels.Length; i++)
                     InvalidatePageLayout(_groupPanels[i]);
-                UpdatePageLayout(_groupPanels[_currentGroup], true);
+                UpdateAllPageLayouts();
+                LayoutCredentialRows();
+                LayoutLinkRows();
             }
         }
 
@@ -2975,19 +2971,46 @@ namespace InspectionWidget
                     return;
                 }
 
-                string error;
-                if (!ConfigTransfer.TryExportFile(source, mode, dialog.FileName,
-                    _store.AuthoritativePath, out error))
+                string outPath = dialog.FileName;
+                string authPath = _store.AuthoritativePath;
+                ShowInfo("正在导出配置…");
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    ShowError(GroupTransfer, "导出失败：" + error, _applyButton);
-                    return;
-                }
-                _exportSourceLabel.Text = "已导出：" + dialog.FileName
-                    + (fullBackup ? "（完整备份）" : "（普通配置）");
-                _exportSourceLabel.Visible = true;
-                InvalidatePageLayout(_groupPanels[_currentGroup]);
-                UpdatePageLayout(_groupPanels[_currentGroup], true);
-                ShowSuccess("导出完成：" + Path.GetFileName(dialog.FileName));
+                    string error = null;
+                    bool ok = false;
+                    try
+                    {
+                        ok = ConfigTransfer.TryExportFile(source, mode, outPath, authPath, out error);
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex.Message;
+                    }
+                    if (_disposedOrClosing || IsDisposed)
+                        return;
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (_disposedOrClosing || IsDisposed)
+                                return;
+                            if (!ok)
+                            {
+                                ShowError(GroupTransfer, "导出失败：" + error, _applyButton);
+                                return;
+                            }
+                            _exportSourceLabel.Text = "已导出：" + outPath
+                                + (fullBackup ? "（完整备份）" : "（普通配置）");
+                            _exportSourceLabel.Visible = true;
+                            InvalidatePageLayout(_groupPanels[_currentGroup]);
+                            UpdatePageLayout(_groupPanels[_currentGroup], true);
+                            ShowSuccess("导出完成：" + Path.GetFileName(outPath));
+                        }));
+                    }
+                    catch
+                    {
+                    }
+                });
             }
         }
 

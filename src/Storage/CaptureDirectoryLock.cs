@@ -72,31 +72,57 @@ namespace InspectionWidget.Storage
             out CaptureDirectoryLock handle,
             out string error)
         {
+            return TryAcquireAll(new[] { rootPath, metadataDir }, timeout, out handle, out error);
+        }
+
+        /// <summary>固定字典序获取任意数量规范锁（自动去重，彻底杜绝多根共享 progress.json 锁不一致或死锁）。</summary>
+        public static bool TryAcquireAll(
+            IEnumerable<string> paths,
+            TimeSpan timeout,
+            out CaptureDirectoryLock handle,
+            out string error)
+        {
             handle = null;
             error = null;
-            string rootKey = NormalizeScopeKey(rootPath);
-            string metaKey = string.IsNullOrWhiteSpace(metadataDir) ? rootKey : NormalizeScopeKey(metadataDir);
-            if (string.Equals(rootKey, metaKey, StringComparison.Ordinal))
-                return TryAcquire(rootPath, timeout, out handle, out error);
-
-            bool rootFirst = string.CompareOrdinal(rootKey, metaKey) < 0;
-            string firstPath = rootFirst ? rootPath : metadataDir;
-            string secondPath = rootFirst ? metadataDir : rootPath;
-
-            CaptureDirectoryLock first;
-            if (!TryAcquire(firstPath, timeout, out first, out error))
-                return false;
-
-            CaptureDirectoryLock second;
-            if (!TryAcquire(secondPath, timeout, out second, out error))
+            var distinct = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (paths != null)
             {
-                first.Dispose();
-                return false;
+                foreach (string p in paths)
+                {
+                    if (string.IsNullOrWhiteSpace(p))
+                        continue;
+                    string key = NormalizeScopeKey(p);
+                    if (!distinct.ContainsKey(key))
+                        distinct[key] = p;
+                }
+            }
+            if (distinct.Count == 0)
+                return TryAcquire("default", timeout, out handle, out error);
+
+            var acquired = new List<CaptureDirectoryLock>(distinct.Count);
+            foreach (var kv in distinct)
+            {
+                CaptureDirectoryLock next;
+                if (!TryAcquire(kv.Value, timeout, out next, out error))
+                {
+                    for (int i = acquired.Count - 1; i >= 0; i--)
+                        acquired[i].Dispose();
+                    return false;
+                }
+                acquired.Add(next);
             }
 
-            first._nestedLock = second;
-            first.WasAbandoned = first.WasAbandoned || second.WasAbandoned;
-            handle = first;
+            CaptureDirectoryLock head = acquired[0];
+            CaptureDirectoryLock tail = head;
+            bool abandoned = head.WasAbandoned;
+            for (int i = 1; i < acquired.Count; i++)
+            {
+                abandoned = abandoned || acquired[i].WasAbandoned;
+                tail._nestedLock = acquired[i];
+                tail = acquired[i];
+            }
+            head.WasAbandoned = abandoned;
+            handle = head;
             return true;
         }
 
