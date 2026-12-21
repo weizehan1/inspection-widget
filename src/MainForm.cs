@@ -16,7 +16,6 @@ using InspectionFolderNavigator = InspectionWidget.Storage.InspectionFolderNavig
 using ScreenshotSaver = InspectionWidget.Storage.ScreenshotSaver;
 using StorageSaveResult = InspectionWidget.Storage.SaveResult;
 using SystemClock = InspectionWidget.Storage.SystemClock;
-using ClipboardCopyResult = InspectionWidget.Storage.ClipboardCopyResult;
 using InspectionFileTransferService = InspectionWidget.Storage.InspectionFileTransferService;
 using UsbSyncResult = InspectionWidget.Storage.UsbSyncResult;
 using UsbSyncStatus = InspectionWidget.Storage.UsbSyncStatus;
@@ -221,7 +220,6 @@ namespace InspectionWidget
         private Panel _credentialZonePanel;
         private Panel _deviceZonePanel;
         private Panel _bottomPanel;
-        private Button _pasteFileButton;
         private Button _usbSyncButton;
         private ContextMenuStrip _usbSyncMenu;
         private Button _openFolderButton;
@@ -1165,30 +1163,15 @@ namespace InspectionWidget
             };
             _feedbackLabel.Click += OnFeedbackLabelClicked;
 
-            _pasteFileButton = new Button
-            {
-                Text = "贴入文件",
-                Font = font12,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = SurfaceColor,
-                ForeColor = PrimaryTextColor,
-                Cursor = Cursors.Hand,
-                AccessibleName = "从剪贴板贴入文件或文件夹"
-            };
-            _pasteFileButton.FlatAppearance.BorderColor = BorderColor;
-            _pasteFileButton.FlatAppearance.BorderSize = 1;
-            _pasteFileButton.FlatAppearance.MouseOverBackColor = UiTheme.NavHoverBackColor;
-            _pasteFileButton.Click += OnPasteClipboardFilesClicked;
-
             _usbSyncButton = new Button
             {
-                Text = "U盘同步",
+                Text = "从 U盘同步",
                 Font = font12,
                 FlatStyle = FlatStyle.Flat,
                 BackColor = SurfaceColor,
                 ForeColor = PrimaryTextColor,
                 Cursor = Cursors.Hand,
-                AccessibleName = "从U盘目录同步今日巡检文件"
+                AccessibleName = "从U盘目录增量同步今日巡检文件"
             };
             _usbSyncButton.FlatAppearance.BorderColor = BorderColor;
             _usbSyncButton.FlatAppearance.BorderSize = 1;
@@ -1224,7 +1207,6 @@ namespace InspectionWidget
             _openFolderButton.Click += OnRootLabelClicked;
 
             _rootToolTip = new ToolTip();
-            _rootToolTip.SetToolTip(_pasteFileButton, "将剪贴板中的文件或文件夹存入今日巡检目录");
             _rootLabel = new Label
             {
                 Font = font11,
@@ -1237,7 +1219,6 @@ namespace InspectionWidget
             };
             _rootLabel.Click += OnRootLabelClicked;
             bottomPanel.Controls.Add(_feedbackLabel);
-            bottomPanel.Controls.Add(_pasteFileButton);
             bottomPanel.Controls.Add(_usbSyncButton);
             bottomPanel.Controls.Add(_openFolderButton);
             bottomPanel.Controls.Add(_rootLabel);
@@ -1305,17 +1286,11 @@ namespace InspectionWidget
             _feedbackLabel.Size = new Size(fullContent, M(22));
             _feedbackLabel.Location = new Point(margin, M(6));
 
-            int actionGap = M(8);
-            int halfW = Math.Max(M(60), (fullContent - actionGap) / 2);
-            int rightHalfW = Math.Max(M(60), fullContent - actionGap - halfW);
             int actionRowY = M(32);
             int actionRowH = M(28);
-            _pasteFileButton.Font = Font12;
-            _pasteFileButton.Size = new Size(halfW, actionRowH);
-            _pasteFileButton.Location = new Point(margin, actionRowY);
             _usbSyncButton.Font = Font12;
-            _usbSyncButton.Size = new Size(rightHalfW, actionRowH);
-            _usbSyncButton.Location = new Point(margin + halfW + actionGap, actionRowY);
+            _usbSyncButton.Size = new Size(fullContent, actionRowH);
+            _usbSyncButton.Location = new Point(margin, actionRowY);
 
             _openFolderButton.Font = Font13Bold;
             _openFolderButton.Size = new Size(fullContent, M(34));
@@ -3326,124 +3301,6 @@ namespace InspectionWidget
         private void OnRootLabelClicked(object sender, EventArgs e)
         {
             OpenInspectionFolders();
-        }
-
-        private void OnPasteClipboardFilesClicked(object sender, EventArgs e)
-        {
-            if (_configWriteProtected)
-            {
-                RetryConfigLoad();
-                return;
-            }
-            if (string.IsNullOrEmpty(_config.RootPath))
-            {
-                ShowFeedback("尚未设置保存目录，请先在设置中选择", true);
-                return;
-            }
-
-            bool clipboardBusy;
-            string[] paths = ReadClipboardFileDropPaths(out clipboardBusy);
-            if (clipboardBusy)
-            {
-                ShowFeedback("剪贴板正被占用，请稍后重试", true);
-                return;
-            }
-            if (paths == null || paths.Length == 0)
-            {
-                ShowFeedback("剪贴板中没有文件或文件夹", true);
-                return;
-            }
-
-            string rootPath = _config.RootPath;
-            string pattern = _config.FolderNamePattern;
-            bool rolled;
-            if (_session != null)
-                _session.EnsureCurrentDayResetIfRolled(out rolled);
-            DateTime now = _clock.Now;
-            InspectionPlanToken token = _session != null ? _session.Plan.CurrentToken : default(InspectionPlanToken);
-            if (_pasteFileButton != null)
-                _pasteFileButton.Enabled = false;
-            ShowFeedback("正在存入剪贴板文件…", false);
-
-            var worker = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
-            {
-                ClipboardCopyResult copyResult;
-                try
-                {
-                    copyResult = _fileTransferService.CopyClipboardItems(
-                        paths, rootPath, pattern, now);
-                }
-                catch (Exception ex)
-                {
-                    copyResult = new ClipboardCopyResult
-                    {
-                        Success = false,
-                        Error = "复制失败：" + ex.Message
-                    };
-                }
-                if (IsDisposed || _formClosing)
-                    return;
-                try
-                {
-                    BeginInvoke(new Action(delegate
-                    {
-                        if (_pasteFileButton != null && !_pasteFileButton.IsDisposed)
-                            _pasteFileButton.Enabled = true;
-                        if (IsDisposed || _formClosing)
-                            return;
-                        if (copyResult.Success)
-                        {
-                            if (_session != null && !string.IsNullOrEmpty(copyResult.SampleSavedFilePath))
-                            {
-                                string progressErr;
-                                _session.RecordSaveSucceeded(copyResult.SampleSavedFilePath, token, out progressErr);
-                                RebuildPlanCard();
-                            }
-                            int total = copyResult.CopiedFileCount + copyResult.CopiedDirectoryCount;
-                            ShowSuccessFeedback("已存入今日目录：" + total + " 项");
-                        }
-                        else
-                        {
-                            ShowFeedback(copyResult.Error ?? "存入剪贴板文件失败", true);
-                        }
-                    }));
-                }
-                catch
-                {
-                }
-            }));
-            worker.IsBackground = true;
-            worker.Start();
-        }
-
-        private static string[] ReadClipboardFileDropPaths(out bool clipboardBusy)
-        {
-            clipboardBusy = false;
-            for (int attempt = 0; attempt < 3; attempt++)
-            {
-                try
-                {
-                    if (!Clipboard.ContainsFileDropList())
-                        return null;
-                    System.Collections.Specialized.StringCollection list = Clipboard.GetFileDropList();
-                    if (list == null || list.Count == 0)
-                        return null;
-                    var paths = new string[list.Count];
-                    list.CopyTo(paths, 0);
-                    return paths;
-                }
-                catch (System.Runtime.InteropServices.ExternalException)
-                {
-                    clipboardBusy = true;
-                    if (attempt < 2)
-                        System.Threading.Thread.Sleep(30);
-                }
-                catch
-                {
-                    return null;
-                }
-            }
-            return null;
         }
 
         private void OnUsbSyncClicked(object sender, EventArgs e)

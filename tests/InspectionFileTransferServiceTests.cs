@@ -8,98 +8,6 @@ namespace InspectionWidget.Tests
     {
         public static void RunAll()
         {
-            TestRunner.Run("剪贴板贴入：未设置根目录与空剪贴板分别报错", () =>
-            {
-                var svc = new InspectionFileTransferService();
-                ClipboardCopyResult noRoot = svc.CopyClipboardItems(
-                    new[] { "/tmp/a.txt" }, null, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
-                Assert.False(noRoot.Success);
-                Assert.True(noRoot.Error.Contains("根目录"));
-
-                string root = CreateTempDir();
-                try
-                {
-                    ClipboardCopyResult empty = svc.CopyClipboardItems(
-                        null, root, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
-                    Assert.False(empty.Success);
-
-                    ClipboardCopyResult missing = svc.CopyClipboardItems(
-                        new[] { Path.Combine(root, "does-not-exist.txt") },
-                        root, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
-                    Assert.False(missing.Success);
-                    Assert.Equal(1, missing.SkippedInvalidCount);
-                }
-                finally
-                {
-                    CleanupDir(root);
-                }
-            });
-
-            TestRunner.Run("剪贴板贴入：文件与文件夹递归拷贝且同名自动顺延编号", () =>
-            {
-                string temp = CreateTempDir();
-                try
-                {
-                    string srcRoot = Path.Combine(temp, "src");
-                    string targetRoot = Path.Combine(temp, "target");
-                    Directory.CreateDirectory(srcRoot);
-
-                    string fileA = Path.Combine(srcRoot, "report.txt");
-                    File.WriteAllText(fileA, "first");
-
-                    string folderB = Path.Combine(srcRoot, "logs");
-                    Directory.CreateDirectory(Path.Combine(folderB, "sub"));
-                    File.WriteAllText(Path.Combine(folderB, "app.log"), "log-1");
-                    File.WriteAllText(Path.Combine(folderB, "sub", "detail.log"), "log-2");
-
-                    var svc = new InspectionFileTransferService();
-                    DateTime day = new DateTime(2026, 11, 18);
-
-                    ClipboardCopyResult first = svc.CopyClipboardItems(
-                        new[] { fileA, folderB }, targetRoot, "巡检-yyyy-MM-dd", day);
-                    Assert.True(first.Success, first.Error);
-                    Assert.Equal(1, first.CopiedFileCount);
-                    Assert.Equal(1, first.CopiedDirectoryCount);
-
-                    string todayDir = Path.Combine(targetRoot, "巡检-2026-11-18");
-                    Assert.True(File.Exists(Path.Combine(todayDir, "report.txt")));
-                    Assert.Equal("first", File.ReadAllText(Path.Combine(todayDir, "report.txt")));
-                    Assert.Equal("log-2", File.ReadAllText(Path.Combine(todayDir, "logs", "sub", "detail.log")));
-
-                    // 再次贴入同名文件与同名文件夹：自动顺延 -1，不覆盖原文件
-                    File.WriteAllText(fileA, "second");
-                    ClipboardCopyResult second = svc.CopyClipboardItems(
-                        new[] { fileA, folderB }, targetRoot, "巡检-yyyy-MM-dd", day);
-                    Assert.True(second.Success, second.Error);
-                    Assert.Equal("first", File.ReadAllText(Path.Combine(todayDir, "report.txt")));
-                    Assert.Equal("second", File.ReadAllText(Path.Combine(todayDir, "report-1.txt")));
-                    Assert.True(Directory.Exists(Path.Combine(todayDir, "logs-1", "sub")));
-                    Assert.Equal("log-2", File.ReadAllText(Path.Combine(todayDir, "logs-1", "sub", "detail.log")));
-                }
-                finally
-                {
-                    CleanupDir(temp);
-                }
-            });
-
-            TestRunner.Run("剪贴板贴入：拒绝将目标上级目录自身拷入今日目录", () =>
-            {
-                string temp = CreateTempDir();
-                try
-                {
-                    string targetRoot = Path.Combine(temp, "work");
-                    Directory.CreateDirectory(targetRoot);
-                    var svc = new InspectionFileTransferService();
-                    ClipboardCopyResult res = svc.CopyClipboardItems(
-                        new[] { targetRoot }, targetRoot, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
-                    Assert.False(res.Success);
-                }
-                finally
-                {
-                    CleanupDir(temp);
-                }
-            });
-
             TestRunner.Run("U盘同步：未配置、盘符失联与当日目录缺失分别返回对应状态", () =>
             {
                 string temp = CreateTempDir();
@@ -174,7 +82,7 @@ namespace InspectionWidget.Tests
                 }
             });
 
-            TestRunner.Run("贴入与U盘同步：目录重迭拒绝、空子目录惰性创建与点文件命名保持", () =>
+            TestRunner.Run("U盘同步：目录重叠拒绝、空子目录惰性创建与点文件命名保持", () =>
             {
                 string temp = CreateTempDir();
                 try
@@ -212,6 +120,113 @@ namespace InspectionWidget.Tests
                         "巡检-yyyy-MM-dd",
                         day);
                     Assert.Equal(UsbSyncStatus.Error, overlapRes.Status);
+                }
+                finally
+                {
+                    CleanupDir(temp);
+                }
+            });
+
+            TestRunner.Run("U盘同步：无残留临时文件且同名文件冲突多次按序顺延", () =>
+            {
+                string temp = CreateTempDir();
+                try
+                {
+                    string usbToday = Path.Combine(temp, "usb", "巡检-2026-11-18");
+                    string targetRoot = Path.Combine(temp, "outer");
+                    string targetToday = Path.Combine(targetRoot, "巡检-2026-11-18");
+                    Directory.CreateDirectory(usbToday);
+                    Directory.CreateDirectory(targetToday);
+
+                    File.WriteAllText(Path.Combine(targetToday, "shot.png"), "v0");
+                    File.WriteAllText(Path.Combine(targetToday, "shot-1.png"), "v1");
+                    File.WriteAllText(Path.Combine(usbToday, "shot.png"), "v2");
+
+                    var svc = new InspectionFileTransferService();
+                    UsbSyncResult res = svc.SyncFromUsb(
+                        Path.Combine(temp, "usb"), targetRoot, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
+                    Assert.Equal(UsbSyncStatus.Success, res.Status);
+                    Assert.Equal(1, res.CopiedFileCount);
+                    Assert.Equal("v2", File.ReadAllText(Path.Combine(targetToday, "shot-2.png")));
+                    Assert.Equal(0, Directory.GetFiles(targetToday, "*.tmp").Length);
+                }
+                finally
+                {
+                    CleanupDir(temp);
+                }
+            });
+
+            TestRunner.Run("U盘同步：源目录为空时返回成功且不创建目标目录", () =>
+            {
+                string temp = CreateTempDir();
+                try
+                {
+                    string usbRoot = Path.Combine(temp, "usb");
+                    string targetRoot = Path.Combine(temp, "outer");
+                    Directory.CreateDirectory(Path.Combine(usbRoot, "巡检-2026-11-18"));
+                    Directory.CreateDirectory(targetRoot);
+
+                    var svc = new InspectionFileTransferService();
+                    UsbSyncResult res = svc.SyncFromUsb(
+                        usbRoot, targetRoot, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
+                    Assert.Equal(UsbSyncStatus.Success, res.Status);
+                    Assert.Equal(0, res.CopiedFileCount);
+                    Assert.Equal(0, res.SkippedFileCount);
+                    Assert.False(Directory.Exists(Path.Combine(targetRoot, "巡检-2026-11-18")));
+                }
+                finally
+                {
+                    CleanupDir(temp);
+                }
+            });
+
+            TestRunner.Run("U盘同步：目标已存在同名文件阻挡同名子目录时自动顺延目录名", () =>
+            {
+                string temp = CreateTempDir();
+                try
+                {
+                    string usbRoot = Path.Combine(temp, "usb");
+                    string targetRoot = Path.Combine(temp, "outer");
+                    string usbSub = Path.Combine(usbRoot, "巡检-2026-11-18", "group");
+                    string targetToday = Path.Combine(targetRoot, "巡检-2026-11-18");
+                    Directory.CreateDirectory(usbSub);
+                    Directory.CreateDirectory(targetToday);
+                    File.WriteAllText(Path.Combine(usbSub, "a.png"), "inside");
+                    File.WriteAllText(Path.Combine(targetToday, "group"), "marker-file");
+
+                    var svc = new InspectionFileTransferService();
+                    UsbSyncResult res = svc.SyncFromUsb(
+                        usbRoot, targetRoot, "巡检-yyyy-MM-dd", new DateTime(2026, 11, 18));
+                    Assert.Equal(UsbSyncStatus.Success, res.Status);
+                    Assert.Equal(1, res.CopiedFileCount);
+                    Assert.Equal("inside", File.ReadAllText(Path.Combine(targetToday, "group-1", "a.png")));
+                }
+                finally
+                {
+                    CleanupDir(temp);
+                }
+            });
+
+            TestRunner.Run("U盘同步：非法日期文件夹模式自动回退默认模式且支持空内容文件去重", () =>
+            {
+                string temp = CreateTempDir();
+                try
+                {
+                    string usbRoot = Path.Combine(temp, "usb");
+                    string targetRoot = Path.Combine(temp, "outer");
+                    string usbToday = Path.Combine(usbRoot, "巡检-2026-11-18");
+                    string targetToday = Path.Combine(targetRoot, "巡检-2026-11-18");
+                    Directory.CreateDirectory(usbToday);
+                    Directory.CreateDirectory(targetToday);
+                    File.WriteAllBytes(Path.Combine(usbToday, "empty.png"), new byte[0]);
+                    File.WriteAllBytes(Path.Combine(targetToday, "empty.png"), new byte[0]);
+
+                    var svc = new InspectionFileTransferService();
+                    UsbSyncResult res = svc.SyncFromUsb(
+                        usbRoot, targetRoot, "../bad*", new DateTime(2026, 11, 18));
+                    Assert.Equal(UsbSyncStatus.Success, res.Status);
+                    Assert.Equal(0, res.CopiedFileCount);
+                    Assert.Equal(1, res.SkippedFileCount);
                 }
                 finally
                 {
