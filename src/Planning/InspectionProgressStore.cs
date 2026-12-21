@@ -155,16 +155,16 @@ namespace InspectionWidget.Planning
             }
         }
 
-        public bool TrySave(InspectionProgressSnapshot snapshot, out string error)
+        /// <summary>落位前预检进度快照序列化大小是否 ≤ 1 MiB（P0-02）。</summary>
+        public static bool TryPreflightSerialize(InspectionProgressSnapshot snapshot, out byte[] bytes, out string error)
         {
+            bytes = null;
             error = null;
             if (snapshot == null)
             {
                 error = "巡检进度快照为空，未保存。";
                 return false;
             }
-
-            byte[] bytes;
             try
             {
                 var serializer = new DataContractJsonSerializer(typeof(InspectionProgressSnapshot));
@@ -179,12 +179,20 @@ namespace InspectionWidget.Planning
                 error = "序列化巡检进度失败：" + ex.Message;
                 return false;
             }
-
             if (bytes.Length > MaxFileBytes)
             {
-                error = "巡检进度序列化后超过 1 MiB 上限，未保存。";
+                bytes = null;
+                error = "巡检进度序列化后超过 1 MiB 上限，已拒绝落盘。";
                 return false;
             }
+            return true;
+        }
+
+        public bool TrySave(InspectionProgressSnapshot snapshot, out string error)
+        {
+            byte[] bytes;
+            if (!TryPreflightSerialize(snapshot, out bytes, out error))
+                return false;
 
             AtomicWriteResult result = _writer.WriteAllBytes(_path, bytes);
             if (!result.Written)

@@ -4,24 +4,41 @@ using System.ComponentModel;
 
 namespace InspectionWidget.Config
 {
-    /// <summary>设备表格的一行；空名称是允许的草稿态，提交时才校验必填。</summary>
-    public sealed class DeviceDraftItem
+    /// <summary>设备表格的一行；空名称是允许的草稿态，提交时才校验必填。支持 INotifyPropertyChanged 自动联动脏状态。</summary>
+    public sealed class DeviceDraftItem : INotifyPropertyChanged
     {
+        private string _name;
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
         public DeviceDraftItem()
         {
         }
 
         public DeviceDraftItem(string name)
         {
-            Name = name;
+            _name = name;
         }
 
-        public string Name { get; set; }
+        public string Name
+        {
+            get { return _name; }
+            set
+            {
+                if (string.Equals(_name, value, StringComparison.Ordinal))
+                    return;
+                _name = value;
+                PropertyChangedEventHandler handler = PropertyChanged;
+                if (handler != null)
+                    handler(this, new PropertyChangedEventArgs("Name"));
+            }
+        }
     }
 
     /// <summary>凭据草稿行：只保存密文基线与编辑状态，不保存明文引用。</summary>
     public sealed class CredentialDraft
     {
+        public string Id;
         public string Title;
         public string OriginalSecret;
         public string Hotkey;
@@ -33,6 +50,7 @@ namespace InspectionWidget.Config
         {
             return new CredentialDraft
             {
+                Id = Id,
                 Title = Title,
                 OriginalSecret = OriginalSecret,
                 Hotkey = Hotkey,
@@ -60,6 +78,8 @@ namespace InspectionWidget.Config
         public readonly List<CredentialDraft> Credentials = new List<CredentialDraft>();
         /// <summary>快捷链接草稿（v1.1.0）：与配置原列表不共享引用。</summary>
         public readonly BindingList<QuickLinkEntry> QuickLinks = new BindingList<QuickLinkEntry>();
+        /// <summary>设备级关联引用草稿（v2.0.0）：与配置原列表不共享引用。</summary>
+        public readonly List<DeviceBindingEntry> DeviceBindings = new List<DeviceBindingEntry>();
         public readonly List<DeviceRenameRecord> PendingDeviceRenames = new List<DeviceRenameRecord>();
         public bool PendingImportDeviceReplace;
 
@@ -73,6 +93,8 @@ namespace InspectionWidget.Config
         public bool IsCredentialCollapsed;
         public bool PlanModeEnabled;
         public bool HideVisitedDevices = true;
+        public bool ReduceMotion;
+        public bool PrivacyMode;
         public string LastDevice;
         public int? WindowLeft;
         public int? WindowTop;
@@ -93,6 +115,7 @@ namespace InspectionWidget.Config
         public void LoadFrom(AppConfig config)
         {
             if (config == null) config = AppConfig.CreateDefault();
+            config.EnsureStableIds();
             Devices.RaiseListChangedEvents = false;
             try
             {
@@ -118,6 +141,7 @@ namespace InspectionWidget.Config
                     if (entry == null) continue;
                     Credentials.Add(new CredentialDraft
                     {
+                        Id = entry.Id,
                         Title = entry.Title,
                         OriginalSecret = entry.EncryptedSecret,
                         Hotkey = entry.Hotkey,
@@ -142,8 +166,19 @@ namespace InspectionWidget.Config
             WindowTop = config.WindowTop;
             TrayHintShown = config.TrayHintShown;
             QuickLinkCloner.ReplaceInto(QuickLinks, config.QuickLinks);
+            DeviceBindings.Clear();
+            if (config.DeviceBindings != null)
+            {
+                for (int i = 0; i < config.DeviceBindings.Count; i++)
+                {
+                    if (config.DeviceBindings[i] != null)
+                        DeviceBindings.Add(config.DeviceBindings[i].Clone());
+                }
+            }
             PlanModeEnabled = config.PlanModeEnabled;
             HideVisitedDevices = config.HideVisitedDevices;
+            ReduceMotion = config.ReduceMotion;
+            PrivacyMode = config.PrivacyMode;
             PendingDeviceRenames.Clear();
             PendingImportDeviceReplace = false;
         }
@@ -171,6 +206,13 @@ namespace InspectionWidget.Config
             Devices.RemoveAt(index);
             if (removed != null && string.Equals(LastDevice, removed, StringComparison.OrdinalIgnoreCase))
                 LastDevice = null;
+            if (!string.IsNullOrWhiteSpace(removed))
+            {
+                DeviceBindings.RemoveAll(delegate(DeviceBindingEntry b)
+                {
+                    return b != null && string.Equals(b.DeviceName, removed.Trim(), StringComparison.OrdinalIgnoreCase);
+                });
+            }
             return true;
         }
 
@@ -196,6 +238,12 @@ namespace InspectionWidget.Config
                     OldName = oldTrimmed,
                     NewName = newTrimmed
                 });
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    DeviceBindingEntry b = DeviceBindings[i];
+                    if (b != null && string.Equals(b.DeviceName, oldTrimmed, StringComparison.OrdinalIgnoreCase))
+                        b.DeviceName = newTrimmed;
+                }
             }
         }
 
@@ -257,8 +305,19 @@ namespace InspectionWidget.Config
                 // 源存在新字段才替换；缺字段时 plan.Result 已保留本机值，
                 // 这里只做深拷贝，不抹除草稿中已有的链接与开关。
                 QuickLinkCloner.ReplaceInto(QuickLinks, plan.Result.QuickLinks);
+                DeviceBindings.Clear();
+                if (plan.Result.DeviceBindings != null)
+                {
+                    for (int i = 0; i < plan.Result.DeviceBindings.Count; i++)
+                    {
+                        if (plan.Result.DeviceBindings[i] != null)
+                            DeviceBindings.Add(plan.Result.DeviceBindings[i].Clone());
+                    }
+                }
                 PlanModeEnabled = plan.Result.PlanModeEnabled;
                 HideVisitedDevices = plan.Result.HideVisitedDevices;
+                ReduceMotion = plan.Result.ReduceMotion;
+                PrivacyMode = plan.Result.PrivacyMode;
                 if (plan.DevicesReplaced)
                 {
                     PendingImportDeviceReplace = true;
@@ -276,6 +335,7 @@ namespace InspectionWidget.Config
                         CredentialEntry entry = plan.Credentials[i];
                         Credentials.Add(new CredentialDraft
                         {
+                            Id = entry.Id,
                             Title = entry.Title,
                             OriginalSecret = entry.EncryptedSecret,
                             Hotkey = entry.Hotkey,
@@ -318,14 +378,18 @@ namespace InspectionWidget.Config
                 FolderNamePattern = FolderPattern,
                 TrayHintShown = TrayHintShown,
                 QuickLinks = QuickLinkCloner.CloneList(QuickLinks),
+                DeviceBindings = CloneBindingsList(DeviceBindings),
                 PlanModeEnabled = PlanModeEnabled,
-                HideVisitedDevices = HideVisitedDevices
+                HideVisitedDevices = HideVisitedDevices,
+                ReduceMotion = ReduceMotion,
+                PrivacyMode = PrivacyMode
             };
             for (int i = 0; i < Credentials.Count; i++)
             {
                 CredentialDraft row = Credentials[i];
                 config.Credentials.Add(new CredentialEntry
                 {
+                    Id = row.Id,
                     Title = row.Title,
                     EncryptedSecret = row.Cleared ? string.Empty : row.OriginalSecret,
                     Hotkey = row.Hotkey,
@@ -333,6 +397,106 @@ namespace InspectionWidget.Config
                 });
             }
             return config;
+        }
+
+        private readonly Dictionary<string, string> _knownDeviceIds =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>注入运行时已知稳定 DeviceId（如来自 InspectionPlan/progress.json），首次添加绑定时直接复用，避免破坏既有截图归属。</summary>
+        public void SeedKnownDeviceIds(IDictionary<string, string> knownIds)
+        {
+            if (knownIds == null) return;
+            foreach (var kv in knownIds)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    _knownDeviceIds[kv.Key.Trim()] = kv.Value;
+            }
+        }
+
+        public DeviceBindingEntry GetOrCreateBinding(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+                return null;
+            string trimmed = deviceName.Trim();
+            for (int i = 0; i < DeviceBindings.Count; i++)
+            {
+                DeviceBindingEntry b = DeviceBindings[i];
+                if (b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(b.DeviceId))
+                        _knownDeviceIds[trimmed] = b.DeviceId;
+                    return b;
+                }
+            }
+            string existingStableId;
+            string newId;
+            if (_knownDeviceIds.TryGetValue(trimmed, out existingStableId) && !string.IsNullOrWhiteSpace(existingStableId))
+            {
+                newId = existingStableId;
+            }
+            else
+            {
+                var usedIds = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    if (DeviceBindings[i] != null && !string.IsNullOrEmpty(DeviceBindings[i].DeviceId))
+                        usedIds.Add(DeviceBindings[i].DeviceId);
+                }
+                foreach (var kv in _knownDeviceIds)
+                {
+                    if (!string.IsNullOrEmpty(kv.Value))
+                        usedIds.Add(kv.Value);
+                }
+                do
+                {
+                    newId = "dev-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+                } while (usedIds.Contains(newId));
+                _knownDeviceIds[trimmed] = newId;
+            }
+            var created = new DeviceBindingEntry
+            {
+                DeviceId = newId,
+                DeviceName = trimmed
+            };
+            DeviceBindings.Add(created);
+            return created;
+        }
+
+        public void SetBinding(string deviceName, string quickLinkId, string credentialId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+                return;
+            string trimmed = deviceName.Trim();
+            if (string.IsNullOrEmpty(quickLinkId) && string.IsNullOrEmpty(credentialId))
+            {
+                // 解绑时保留已知稳定 DeviceId，防止后续重绑换发新 ID
+                for (int i = 0; i < DeviceBindings.Count; i++)
+                {
+                    DeviceBindingEntry b = DeviceBindings[i];
+                    if (b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(b.DeviceId))
+                        _knownDeviceIds[trimmed] = b.DeviceId;
+                }
+                DeviceBindings.RemoveAll(delegate(DeviceBindingEntry b)
+                {
+                    return b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase);
+                });
+                return;
+            }
+            DeviceBindingEntry entry = GetOrCreateBinding(trimmed);
+            entry.LinkedQuickLinkId = string.IsNullOrEmpty(quickLinkId) ? null : quickLinkId;
+            entry.LinkedCredentialId = string.IsNullOrEmpty(credentialId) ? null : credentialId;
+        }
+
+        private static List<DeviceBindingEntry> CloneBindingsList(List<DeviceBindingEntry> source)
+        {
+            var result = new List<DeviceBindingEntry>();
+            if (source == null) return result;
+            for (int i = 0; i < source.Count; i++)
+            {
+                if (source[i] != null)
+                    result.Add(source[i].Clone());
+            }
+            return result;
         }
     }
 }

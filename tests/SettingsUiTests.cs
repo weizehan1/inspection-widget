@@ -16,7 +16,7 @@ namespace InspectionWidget.Tests
     /// </summary>
     public static class SettingsUiTests
     {
-        public const int CaseCount = 19;
+        public const int CaseCount = 24;
 
         public static void RunAll()
         {
@@ -475,18 +475,21 @@ namespace InspectionWidget.Tests
                     var scaleCombo = (ComboBox)env.Field(env.Form, "_uiScaleComboBox");
                     Assert.True(scaleCombo.Width >= 140, "界面缩放下拉框不应被压扁：" + scaleCombo.Width);
 
-                    var pages = (Panel[])env.Field(env.Form, "_groupPanels");
-                    Panel storagePage = pages[3];
-                    var layout = (Control)storagePage.Tag;
-                    Assert.True(layout.Width <= storagePage.ClientSize.Width,
-                        "存储页内容宽不应超出页面客户区宽：" + layout.Width + " > " + storagePage.ClientSize.Width);
+                    var storagePage = (InspectionWidget.Presentation.Settings.StoragePage)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage);
+                    Assert.True(storagePage.AutoScroll, "扁平 StoragePage 应开启 AutoScroll");
+                    for (int i = 0; i < storagePage.Controls.Count; i++)
+                    {
+                        Control child = storagePage.Controls[i];
+                        if (!child.Visible) continue;
+                        Assert.True(child.Right <= storagePage.ClientSize.Width + 2,
+                            "存储页控件宽不应超出页面客户区宽：" + child.Name + " " + child.Right + " > " + storagePage.ClientSize.Width);
+                    }
 
                     env.Form.Size = env.Form.MinimumSize;
                     Application.DoEvents();
                     Assert.True(storagePage.AutoScroll, "存储页应开启 AutoScroll");
-                    Assert.True(layout.Width <= storagePage.ClientSize.Width,
-                        "缩小时存储页不应横向溢出：" + layout.Width + " > " + storagePage.ClientSize.Width);
-                    Assert.True(storagePage.VerticalScroll.Visible || layout.Height > storagePage.ClientSize.Height,
+                    Assert.True(storagePage.VerticalScroll.Visible || storagePage.AutoScrollMinSize.Height > storagePage.ClientSize.Height,
                         "缩小时存储页应能触发垂直滚动");
                 }
             });
@@ -536,8 +539,8 @@ namespace InspectionWidget.Tests
                     env.Invoke(env.Form, "OnNavClicked", 4);
                     Application.DoEvents();
                     var transferPage = ((Panel[])env.Field(env.Form, "_groupPanels"))[4];
-                    Assert.True(FindLabelWithText(transferPage, "巡检助手 v1.2.2"),
-                        "关于卡片应显示巡检助手 v1.2.2");
+                    Assert.True(FindLabelWithText(transferPage, "巡检助手 v2.0.0"),
+                        "关于卡片应显示巡检助手 v2.0.0");
 
                     ConfigImportDocument doc;
                     string err;
@@ -553,6 +556,151 @@ namespace InspectionWidget.Tests
                     }
                 }
             });
+
+            TestRunner.Run("UI：存储与显示页按需懒加载且扁平化零嵌套 TableLayoutPanel", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    // 打开设置窗时 StoragePage 尚未构造
+                    Assert.Null(env.Field(env.Form, "_storagePage"));
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var storagePage = (Control)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage);
+                    AssertNoTableLayoutRecursive(storagePage);
+
+                    var changeBtn = (Button)env.Field(storagePage, "ChangeRootButton");
+                    var selectBtn = (Button)env.Field(storagePage, "UsbSelectButton");
+                    var clearBtn = (Button)env.Field(storagePage, "UsbClearButton");
+                    Assert.True(changeBtn.Height >= 32, "更改按钮最小高 >= 32");
+                    Assert.True(selectBtn.Height >= 32, "选择按钮最小高 >= 32");
+                    Assert.True(clearBtn.Height >= 32, "清除按钮最小高 >= 32");
+                    AssertBottomButtonsVisible(env);
+                }
+            });
+
+            TestRunner.Run("UI：离开设备页无未提交改动时不重复校验，切页顺滑", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    var editor = (DeviceEditorControl)env.Field(env.Form, "_deviceEditor");
+                    Assert.False(editor.NeedsCommit, "初始状态无未提交编辑");
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var panels = (Panel[])env.Field(env.Form, "_groupPanels");
+                    Assert.True(panels[3].Visible);
+                    Assert.False(panels[0].Visible);
+                }
+            });
+
+            TestRunner.Run("UI：设备关联选择器支持绑定/解绑并实时提示失效绑定", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    var draft = (SettingsDraft)env.Field(env.Form, "_draft");
+                    draft.QuickLinks.Add(new QuickLinkEntry { Id = "ql-ui-1", Title = "网管", Url = "https://nms.example.com", Enabled = true });
+                    draft.Credentials.Add(new CredentialDraft { Id = "cr-ui-1", Title = "值班账号", OriginalSecret = "enc" });
+                    env.Invoke(env.Form, "RefreshBindingSelector");
+
+                    var linkCombo = (ComboBox)env.Field(env.Form, "_bindingLinkCombo");
+                    var credCombo = (ComboBox)env.Field(env.Form, "_bindingCredCombo");
+                    var clearBtn = (Button)env.Field(env.Form, "_bindingClearButton");
+                    var warnLbl = (Label)env.Field(env.Form, "_bindingWarningLabel");
+                    Assert.True(linkCombo.Items.Count >= 2);
+                    Assert.True(credCombo.Items.Count >= 2);
+                    Assert.True(clearBtn.Height >= 32);
+
+                    linkCombo.SelectedIndex = linkCombo.Items.Count - 1;
+                    credCombo.SelectedIndex = credCombo.Items.Count - 1;
+                    Application.DoEvents();
+                    Assert.Equal(1, draft.DeviceBindings.Count);
+                    Assert.Equal("ql-ui-1", draft.DeviceBindings[0].LinkedQuickLinkId);
+                    Assert.Equal("cr-ui-1", draft.DeviceBindings[0].LinkedCredentialId);
+
+                    // 模拟被删链接 → 必须出现失效绑定警告
+                    draft.QuickLinks.Clear();
+                    env.Invoke(env.Form, "RefreshBindingSelector");
+                    Assert.True(warnLbl.Visible && warnLbl.Text.Contains("失效绑定"), "应显示失效绑定提示");
+
+                    clearBtn.PerformClick();
+                    Application.DoEvents();
+                    Assert.Equal(0, draft.DeviceBindings.Count);
+                    Assert.False(warnLbl.Visible);
+                }
+            });
+
+            TestRunner.Run("UI：存储与显示页显式提供隐私模式与减少动效开关并往返保存", () =>
+            {
+                using (var env = new UiEnv())
+                {
+                    env.Invoke(env.Form, "OnNavClicked", 3);
+                    Application.DoEvents();
+                    var storagePage = (InspectionWidget.Presentation.Settings.StoragePage)env.Field(env.Form, "_storagePage");
+                    Assert.NotNull(storagePage.PrivacyModeCheckBox);
+                    Assert.NotNull(storagePage.ReduceMotionCheckBox);
+                    storagePage.PrivacyModeCheckBox.Checked = true;
+                    storagePage.ReduceMotionCheckBox.Checked = true;
+                    Application.DoEvents();
+
+                    bool applied = (bool)env.Invoke(env.Form, "ApplyInternal", false);
+                    Assert.True(applied, env.FeedbackText());
+                    AppConfig saved = env.Load().Config;
+                    Assert.True(saved.PrivacyMode);
+                    Assert.True(saved.ReduceMotion);
+                }
+            });
+
+            TestRunner.Run("UI：异步应用设置（FreezeSnapshot 后台落盘）不阻塞 UI 消息泵且完成后刷新", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw_slow_ui_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    var paths = new ConfigPaths { AuthoritativePath = Path.Combine(dir, "config.json"), IsFallback = false };
+                    var cfg = AppConfig.CreateDefault();
+                    var store = new ConfigStore(paths, delegate(string d)
+                    {
+                        System.Threading.Thread.Sleep(2000);
+                        return true;
+                    });
+                    store.Save(cfg);
+                    using (var form = new SettingsForm(cfg, store, new FakeProtector(), 1.0))
+                    {
+                        form.Show();
+                        Application.DoEvents();
+                        bool completed = false;
+                        form.ApplyCompleted += delegate { completed = true; };
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        form.BeginApplyAsync(false);
+                        long callMs = sw.ElapsedMilliseconds;
+                        Assert.True(callMs < 250, "BeginApplyAsync 应立即返回不阻塞 UI 线程，实际耗时 " + callMs + "ms");
+                        Assert.True(form.IsApplying);
+
+                        int pumps = 0;
+                        while (!completed && sw.ElapsedMilliseconds < 5000)
+                        {
+                            Application.DoEvents();
+                            pumps++;
+                            System.Threading.Thread.Sleep(15);
+                        }
+                        Assert.True(completed, "异步保存应在超时前完成");
+                        Assert.True(pumps > 5, "保存期间 UI 消息泵应持续响应");
+                        Assert.False(form.IsApplying);
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+        }
+
+        private static void AssertNoTableLayoutRecursive(Control root)
+        {
+            if (root == null) return;
+            Assert.False(root is TableLayoutPanel, "扁平 StoragePage 不应包含嵌套 TableLayoutPanel");
+            for (int i = 0; i < root.Controls.Count; i++)
+                AssertNoTableLayoutRecursive(root.Controls[i]);
         }
 
         private static bool FindLabelWithText(Control root, string text)

@@ -36,8 +36,9 @@ namespace InspectionWidget
         public static readonly Color WarningBorderColor = Color.FromArgb(0xE9, 0xC8, 0x9B);
 
         public static readonly Color PrimaryTextColor = Color.FromArgb(0x1F, 0x24, 0x21);
-        public static readonly Color SecondaryTextColor = Color.FromArgb(0x57, 0x5B, 0x58);
-        public static readonly Color WeakTextColor = Color.FromArgb(0x76, 0x7A, 0x75);
+        public static readonly Color SecondaryTextColor = Color.FromArgb(0x52, 0x56, 0x53);
+        // WCAG AA: #5F645F 对 #FFFFFF >= 6.0:1，对 #F6F5F1 >= 5.5:1，对 #EDEBE4 >= 5.07:1
+        public static readonly Color WeakTextColor = Color.FromArgb(0x5F, 0x64, 0x5F);
 
         public static readonly Color PageBackColor = Color.FromArgb(0xF6, 0xF5, 0xF1);
         public static readonly Color CardBackColor = Color.FromArgb(0xFF, 0xFF, 0xFF);
@@ -50,6 +51,113 @@ namespace InspectionWidget
         public static readonly Color AlternatingRowBackColor = Color.FromArgb(0xFA, 0xF9, 0xF6);
         public static readonly Color BorderColor = Color.FromArgb(0xDC, 0xD9, 0xD0);
         public static readonly Color BorderSoftColor = Color.FromArgb(0xE7, 0xE4, 0xDC);
+        // 交互控件描边（>= 3.0:1 对白底，满足 WCAG 1.4.11 非文本对比度）
+        public static readonly Color ControlBorderColor = Color.FromArgb(0x7D, 0x82, 0x7E);
+
+        public static Color EffectivePageBack
+        {
+            get { return IsHighContrast() ? SystemColors.Window : PageBackColor; }
+        }
+
+        public static Color EffectiveCardBack
+        {
+            get { return IsHighContrast() ? SystemColors.Window : CardBackColor; }
+        }
+
+        public static Color EffectivePrimaryText
+        {
+            get { return IsHighContrast() ? SystemColors.WindowText : PrimaryTextColor; }
+        }
+
+        public static Color EffectiveSecondaryText
+        {
+            get { return IsHighContrast() ? SystemColors.ControlText : SecondaryTextColor; }
+        }
+
+        public static Color EffectiveAccent
+        {
+            get { return IsHighContrast() ? SystemColors.Highlight : AccentColor; }
+        }
+
+        public static Color EffectiveBorder
+        {
+            get { return IsHighContrast() ? SystemColors.WindowFrame : ControlBorderColor; }
+        }
+
+        public static bool IsHighContrast()
+        {
+            try { return SystemInformation.HighContrast; }
+            catch { return false; }
+        }
+
+        /// <summary>计算两种颜色的 WCAG 2.1 对比度（1.0 ~ 21.0）。</summary>
+        public static double ContrastRatio(Color foreground, Color background)
+        {
+            double l1 = RelativeLuminance(foreground);
+            double l2 = RelativeLuminance(background);
+            double lighter = Math.Max(l1, l2);
+            double darker = Math.Min(l1, l2);
+            return (lighter + 0.05) / (darker + 0.05);
+        }
+
+        private static double RelativeLuminance(Color c)
+        {
+            double r = ChannelLuminance(c.R);
+            double g = ChannelLuminance(c.G);
+            double b = ChannelLuminance(c.B);
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+
+        private static double ChannelLuminance(byte channel)
+        {
+            double s = channel / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        public sealed class UiFontSet
+        {
+            public readonly Font Body;
+            public readonly Font BodyBold;
+            public readonly Font Small;
+            public readonly Font SmallBold;
+            public readonly Font Subtitle;
+            public readonly Font PanelTitle;
+            public readonly Font Title;
+            public readonly Font MonoCounter;
+
+            public UiFontSet(double scale)
+            {
+                Body = CreateFont(13f * (float)scale, FontStyle.Regular);
+                BodyBold = CreateFont(13f * (float)scale, FontStyle.Bold);
+                Small = CreateFont(11f * (float)scale, FontStyle.Regular);
+                SmallBold = CreateFont(11f * (float)scale, FontStyle.Bold);
+                Subtitle = CreateFont(12f * (float)scale, FontStyle.Regular);
+                PanelTitle = CreateFont(15f * (float)scale, FontStyle.Bold);
+                Title = CreateFont(20f * (float)scale, FontStyle.Bold);
+                MonoCounter = CreateMonoFont(18f * (float)scale, FontStyle.Bold);
+            }
+        }
+
+        private static readonly Dictionary<double, UiFontSet> ScopedFontCache =
+            new Dictionary<double, UiFontSet>();
+
+        /// <summary>窗口级线程安全字体集（按缩放因子缓存，不改动全局静态状态）。</summary>
+        public static UiFontSet GetFonts(double scale)
+        {
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale))
+                scale = 1.0;
+            double key = Math.Round(scale, 4);
+            lock (FontGate)
+            {
+                UiFontSet set;
+                if (!ScopedFontCache.TryGetValue(key, out set))
+                {
+                    set = new UiFontSet(key);
+                    ScopedFontCache[key] = set;
+                }
+                return set;
+            }
+        }
 
         private sealed class FontSet
         {
@@ -187,6 +295,8 @@ namespace InspectionWidget
 
         private static void ScaleLayoutCore(Control control, double factor, bool isRoot)
         {
+            if (control is InspectionWidget.Presentation.Layout.ISelfScaledLayout)
+                return;
             if (isRoot)
             {
                 if (control is Form)
@@ -281,7 +391,7 @@ namespace InspectionWidget
             var button = BaseButton(text);
             button.BackColor = CardBackColor;
             button.ForeColor = PrimaryTextColor;
-            button.FlatAppearance.BorderColor = BorderColor;
+            button.FlatAppearance.BorderColor = ControlBorderColor;
             button.FlatAppearance.BorderSize = 1;
             button.FlatAppearance.MouseOverBackColor = SurfaceColor;
             return button;
@@ -481,7 +591,8 @@ namespace InspectionWidget
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand,
                 Margin = new Padding(0, 0, 8, 0),
-                UseVisualStyleBackColor = false
+                UseVisualStyleBackColor = false,
+                UseCompatibleTextRendering = false
             };
         }
 

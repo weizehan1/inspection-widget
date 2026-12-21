@@ -12,6 +12,7 @@ namespace InspectionWidget.Config
                 return null;
             return new QuickLinkEntry
             {
+                Id = source.Id,
                 Title = source.Title,
                 Url = source.Url,
                 Enabled = source.Enabled

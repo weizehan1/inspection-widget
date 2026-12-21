@@ -41,8 +41,32 @@ namespace InspectionWidget.Planning
         [DataMember(Name = "completionPending", Order = 6)]
         public bool CompletionPending { get; set; }
 
-        /// <summary>本轮已保存的成功截图路径（用于重启后目录导航）。</summary>
+        /// <summary>本轮已保存的成功截图路径（兼容保留的投影）。</summary>
         [DataMember(Name = "savedPaths", Order = 7)]
         public List<string> SavedPaths { get; set; }
+
+        /// <summary>v2 单调修订号。</summary>
+        [DataMember(Name = "revision", Order = 8, EmitDefaultValue = false)]
+        public int Revision { get; set; }
+
+        /// <summary>v2 最近一次操作标识。</summary>
+        [DataMember(Name = "lastOperationId", Order = 9, EmitDefaultValue = false)]
+        public string LastOperationId { get; set; }
+
+        /// <summary>v2 设备名 → 稳定 DeviceId 映射。</summary>
+        [DataMember(Name = "deviceIds", Order = 10, EmitDefaultValue = false)]
+        public Dictionary<string, string> DeviceIds { get; set; }
+
+        /// <summary>v2 可恢复截图元数据记录列表。</summary>
+        [DataMember(Name = "captureRecords", Order = 11, EmitDefaultValue = false)]
+        public List<CaptureRecord> CaptureRecords { get; set; }
+
+        /// <summary>v2 设备 ID → 最新有效 CaptureId 映射。</summary>
+        [DataMember(Name = "latestCaptureByDevice", Order = 12, EmitDefaultValue = false)]
+        public Dictionary<string, string> LatestCaptureByDevice { get; set; }
+
+        /// <summary>v1 迁移时被隔离的外来路径（不参与覆盖/打包）。</summary>
+        [DataMember(Name = "legacyExternalPaths", Order = 13, EmitDefaultValue = false)]
+        public List<string> LegacyExternalPaths { get; set; }
     }
 }

@@ -23,7 +23,7 @@ namespace InspectionWidget
         private readonly TextBox _deviceChangeBox;
         private readonly Label _errorLabel;
         private readonly ToolTip _errorToolTip = new ToolTip();
-        private readonly double _uiScaleFactor;
+        private double _uiScaleFactor;
         private Icon _ownedAppIcon;
 
         public ConfigImportPlan Plan { get; private set; }
@@ -42,6 +42,16 @@ namespace InspectionWidget
             _protector = protector;
             _uiScaleFactor = uiScaleFactor;
             UiTheme.UseFontScale(_uiScaleFactor);
+            DpiChanged += delegate(object sender, DpiChangedEventArgs e)
+            {
+                if (e.DeviceDpiOld > 0 && e.DeviceDpiNew > 0 && e.DeviceDpiOld != e.DeviceDpiNew)
+                {
+                    double factor = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+                    _uiScaleFactor *= factor;
+                    UiTheme.UseFontScale(_uiScaleFactor);
+                    UiTheme.ScaleLayout(this, factor);
+                }
+            };
 
             Text = "导入配置预览";
             Font = UiTheme.BodyFont;
@@ -295,12 +305,12 @@ namespace InspectionWidget
                 Padding = new Padding(0, 2, 0, 0)
             };
             var importButton = UiTheme.PrimaryButton("导入到草稿");
-            importButton.Width = 120;
             importButton.Margin = new Padding(0);
+            DialogCardHelper.FitButton(importButton, 1.0);
             importButton.Click += delegate { Accept(); };
             var cancelButton = UiTheme.SecondaryButton("取消");
-            cancelButton.Width = 88;
             cancelButton.Margin = new Padding(0, 0, 8, 0);
+            DialogCardHelper.FitButton(cancelButton, 1.0);
             cancelButton.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             buttons.Controls.Add(importButton);
             buttons.Controls.Add(cancelButton);
@@ -341,7 +351,7 @@ namespace InspectionWidget
         private void UpdateMode()
         {
             bool replace = _replaceRadio.Checked;
-            _importRootCheck.Enabled = replace && _document.Has("RootPath");
+            _importRootCheck.Enabled = replace && (_document.Has("RootPath") || _document.Has("UsbSyncRootPath"));
             _replaceCredentialsCheck.Enabled = replace && _document.CredentialsPresent;
             _restoreLocalCheck.Enabled = replace && _document.IsFullBackup;
             if (!replace)

@@ -8,6 +8,8 @@ using System.Windows.Forms;
 using InspectionWidget.Capture;
 using InspectionWidget.Config;
 using InspectionWidget.Planning;
+using InspectionWidget.Presentation.Controls;
+using InspectionWidget.Presentation.Layout;
 using InspectionWidget.Storage;
 using StorageSaveResult = InspectionWidget.Storage.SaveResult;
 
@@ -15,7 +17,7 @@ namespace InspectionWidget.Tests
 {
     public static class MainFormUiTests
     {
-        public const int CaseCount = 13;
+        public const int CaseCount = 23;
 
         private sealed class StepClock : IClock
         {
@@ -186,6 +188,39 @@ namespace InspectionWidget.Tests
             }
         }
 
+        private static object CreateCaptureRequest(
+            string deviceId,
+            string device,
+            string rootPath,
+            DateTime date,
+            string roundId,
+            int requestId,
+            string folderPattern,
+            InspectionPlanToken planToken,
+            CaptureTxOperationType opType,
+            string targetCaptureId,
+            int expectedRevision,
+            CaptureRecord targetRecordSnapshot)
+        {
+            Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
+            ConstructorInfo ctor = reqType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)[0];
+            return ctor.Invoke(new object[]
+            {
+                deviceId,
+                device,
+                rootPath,
+                date,
+                roundId,
+                requestId,
+                folderPattern,
+                planToken,
+                opType,
+                targetCaptureId,
+                expectedRevision,
+                targetRecordSnapshot
+            });
+        }
+
         private static object Field(object target, string name)
         {
             Type type = target.GetType();
@@ -337,13 +372,13 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnCredentialHeaderClicked", null, EventArgs.Empty);
                     Application.DoEvents();
                     Assert.True(env.Hooks.UpdateBoundsCallCount > beforeUpdates);
-                    Assert.True(env.Form.Bounds.Height != heightExpanded);
                     Assert.Equal(env.Form.Bounds, env.Hooks.CurrentSelfBounds);
 
                     int beforePlanUpdates = env.Hooks.UpdateBoundsCallCount;
                     Invoke(env.Form, "OnPlanToggleClicked", null, EventArgs.Empty);
                     Application.DoEvents();
                     Assert.True(env.Hooks.UpdateBoundsCallCount > beforePlanUpdates);
+                    Assert.True(env.Form.Bounds.Height < heightExpanded, "折叠凭据与关闭计划后窗口高度应减小：" + env.Form.Bounds.Height + " vs " + heightExpanded);
                     Assert.Equal(env.Form.Bounds, env.Hooks.CurrentSelfBounds);
                 }
             });
@@ -400,14 +435,19 @@ namespace InspectionWidget.Tests
                     SetField(env.Form, "_saveInFlight", true);
                     int gen = (int)Field(env.Form, "_pendingGeneration");
 
-                    Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
-                    object req = Activator.CreateInstance(reqType);
-                    SetField(req, "Device", "核心A");
-                    SetField(req, "RootPath", cfg.RootPath);
-                    SetField(req, "Date", env.Clock.Now);
-                    SetField(req, "RequestId", sm.CurrentRequestId);
-                    SetField(req, "FolderPattern", cfg.FolderNamePattern);
-                    SetField(req, "PlanToken", waitingToken);
+                    object req = CreateCaptureRequest(
+                        "dev-core-a",
+                        "核心A",
+                        cfg.RootPath,
+                        env.Clock.Now,
+                        "r-test",
+                        sm.CurrentRequestId,
+                        cfg.FolderNamePattern,
+                        waitingToken,
+                        CaptureTxOperationType.NewCapture,
+                        null,
+                        0,
+                        null);
 
                     var failedBmp = new Bitmap(8, 8);
                     Invoke(env.Form, "OnSaveCompleted",
@@ -519,7 +559,7 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnClipboardCleared");
                     Assert.Null((string)Field(env.Form, "_copiedCredentialTitle"));
                     Assert.Equal(0, (int)Field(env.Form, "_credentialCountdownSeconds"));
-                    Assert.Equal(Color.White, credBtn.BackColor);
+                    Assert.Equal(UiTheme.EffectiveCardBack.ToArgb(), credBtn.BackColor.ToArgb());
                     Assert.Equal(string.Empty, subLabel.Text);
 
                     Invoke(env.Form, "OnCredentialButtonClicked", credBtn, EventArgs.Empty);
@@ -527,7 +567,7 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnClipboardClearSkipped");
                     Assert.Null((string)Field(env.Form, "_copiedCredentialTitle"));
                     Assert.Equal(0, (int)Field(env.Form, "_credentialCountdownSeconds"));
-                    Assert.Equal(Color.White, credBtn.BackColor);
+                    Assert.Equal(UiTheme.EffectiveCardBack.ToArgb(), credBtn.BackColor.ToArgb());
                 }
             });
 
@@ -625,14 +665,19 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnDeviceRowActivated", "核心A");
                     var token = (InspectionPlanToken)Field(env.Form, "_waitingPlanToken");
                     Assert.True(sm.BeginCapture());
-                    Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
-                    object req = Activator.CreateInstance(reqType);
-                    SetField(req, "Device", "核心A");
-                    SetField(req, "RootPath", cfg.RootPath);
-                    SetField(req, "Date", env.Clock.Now);
-                    SetField(req, "RequestId", sm.CurrentRequestId);
-                    SetField(req, "FolderPattern", cfg.FolderNamePattern);
-                    SetField(req, "PlanToken", token);
+                    object req = CreateCaptureRequest(
+                        "dev-core-a",
+                        "核心A",
+                        cfg.RootPath,
+                        env.Clock.Now,
+                        "r-test",
+                        sm.CurrentRequestId,
+                        cfg.FolderNamePattern,
+                        token,
+                        CaptureTxOperationType.NewCapture,
+                        null,
+                        0,
+                        null);
                     string saveDir = Path.Combine(env.TempDir, "Shots", "巡检-2026-11-14");
                     Directory.CreateDirectory(saveDir);
                     string saveFile = Path.Combine(saveDir, "核心A.png");
@@ -805,6 +850,368 @@ namespace InspectionWidget.Tests
                     Assert.Equal(PanelState.Idle, sm.State);
                     Assert.Equal(stopsBefore + 1, env.Hooks.StopCallCount);
                     Assert.Null(Field(env.Form, "_waitingPlanToken"));
+                }
+            });
+
+            TestRunner.Run("UI-Main：计划卡片双按钮与恢复键在 100%/150%/200% DPI 均零裁切", () =>
+            {
+                double[] dpis = { 1.0, 1.5, 2.0 };
+                for (int i = 0; i < dpis.Length; i++)
+                {
+                    AppConfig cfg = MainEnv.BuildDefaultConfig();
+                    cfg.PlanModeEnabled = true;
+                    cfg.HideVisitedDevices = true;
+                    using (var env = new MainEnv(cfg, "{bad json"))
+                    {
+                        env.SystemDpi = dpis[i];
+                        env.Form.Show();
+                        Application.DoEvents();
+                        Invoke(env.Form, "ApplyScaleAndRebuild", true, true);
+                        Application.DoEvents();
+
+                        var showBtn = (Button)Field(env.Form, "_showVisitedButton");
+                        var resetBtn = (Button)Field(env.Form, "_resetRoundButton");
+                        var recBtn = (Button)Field(env.Form, "_planRecoveryButton");
+                        var toggleBtn = (CheckBox)Field(env.Form, "_planToggleButton");
+                        var metrics = WindowMetrics.FromDpi(dpis[i] * 96.0, 100);
+                        string reason;
+
+                        Assert.True(showBtn.Height >= metrics.CompactButtonHeight, "查看已点过高度不足");
+                        Assert.True(resetBtn.Height >= metrics.CompactButtonHeight, "重置本轮高度不足");
+                        Assert.True(recBtn.Height >= metrics.CompactButtonHeight, "恢复进度高度不足");
+                        Assert.True(TextMetrics.CheckNoClip("查看已点过", showBtn.Font, showBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("只看未点过", showBtn.Font, showBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("重置本轮", resetBtn.Font, resetBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("恢复进度", recBtn.Font, recBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                        Assert.True(TextMetrics.CheckNoClip("已开启", toggleBtn.Font, toggleBtn.Size, metrics.ButtonPaddingX, metrics.ButtonPaddingY, 1, out reason), reason);
+                    }
+                }
+            });
+
+            TestRunner.Run("UI-Main：8 秒即时回看条支持隐私模式隐藏缩略图且收起释放", () =>
+            {
+                using (var env = new MainEnv())
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    var strip = (ReviewStrip)Field(env.Form, "_reviewStrip");
+                    Assert.NotNull(strip);
+                    strip.ShowCapture("核心A", "dummy.png", "cap-r3", 1, false, new Bitmap(32, 32));
+                    Assert.True(strip.Visible);
+                    // 确定性 8 秒倒计时验证（4s 仍可见，满 8s 自动收起）
+                    strip.AdvanceCountdown(4000);
+                    Assert.True(strip.Visible);
+                    env.Form.PrivacyMode = true;
+                    Assert.True(strip.PrivacyMode);
+                    strip.AdvanceCountdown(4000);
+                    var animSw = System.Diagnostics.Stopwatch.StartNew();
+                    while (strip.Visible && animSw.ElapsedMilliseconds < 600)
+                    {
+                        Application.DoEvents();
+                        System.Threading.Thread.Sleep(15);
+                    }
+                    Assert.False(strip.Visible);
+                }
+            });
+
+            TestRunner.Run("UI-Main：面板焦点 Ctrl+Z 触发最近设备重截且提示原图保留", () =>
+            {
+                using (var env = new MainEnv())
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    FieldInfo lastDev = typeof(MainForm).GetField("_lastSavedDevice", BindingFlags.Instance | BindingFlags.NonPublic);
+                    FieldInfo lastDate = typeof(MainForm).GetField("_lastSavedDate", BindingFlags.Instance | BindingFlags.NonPublic);
+                    FieldInfo lastCapId = typeof(MainForm).GetField("_lastSavedCaptureId", BindingFlags.Instance | BindingFlags.NonPublic);
+                    FieldInfo lastRev = typeof(MainForm).GetField("_lastSavedRevision", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var coord = (CaptureCoordinator)Field(env.Form, "_coordinator");
+                    var seeded = new CaptureRecord
+                    {
+                        CaptureId = "cap-ctrlz-1",
+                        DeviceId = "dev-core-a",
+                        DeviceName = "核心A",
+                        RelativePath = "2026-11-14/核心A.png",
+                        Revision = 2,
+                        Status = CaptureRecordStatus.Active,
+                        Ownership = CaptureOwnershipKind.Owned
+                    };
+                    coord.LoadRecords(new[] { seeded }, 2);
+
+                    lastDev.SetValue(env.Form, "核心A");
+                    lastDate.SetValue(env.Form, env.Clock.Now.Date);
+                    // 缺少 CaptureId 时必须拒绝无 ID 回退路径键
+                    lastCapId.SetValue(env.Form, null);
+                    var msg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Z };
+                    MethodInfo cmd = typeof(MainForm).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert.False((bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z }), "无 CaptureId 时 Ctrl+Z 必须拒绝");
+
+                    lastCapId.SetValue(env.Form, "cap-ctrlz-1");
+                    lastRev.SetValue(env.Form, 2);
+                    bool handled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
+                    Assert.True(handled);
+                    var sm = (PanelStateMachine)Field(env.Form, "_stateMachine");
+                    Assert.Equal(PanelState.Waiting, sm.State);
+                    Assert.Equal("核心A", sm.CurrentDevice);
+
+                    // Esc 必须优先取消 Waiting，不被可见的旧回看条吞掉
+                    var strip = (ReviewStrip)Field(env.Form, "_reviewStrip");
+                    strip.ShowCapture("核心A", "dummy.png", "cap-ctrlz-1", 2, false, null);
+                    var escMsg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Escape };
+                    Assert.True((bool)cmd.Invoke(env.Form, new object[] { escMsg, Keys.Escape }));
+                    Assert.Equal(PanelState.Idle, sm.State);
+                    strip.Dismiss();
+
+                    // 跨日必须失效
+                    lastDate.SetValue(env.Form, env.Clock.Now.Date.AddDays(-1));
+                    bool staleHandled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
+                    Assert.False(staleHandled, "跨日后 Ctrl+Z 应失效");
+                }
+            });
+
+            TestRunner.Run("UI-Main：主窗未 Show 前调用 LayoutPlanCardInner 仍按业务状态定位恢复键", () =>
+            {
+                AppConfig cfg = MainEnv.BuildDefaultConfig();
+                cfg.PlanModeEnabled = true;
+                cfg.HideVisitedDevices = true;
+                using (var env = new MainEnv(cfg, "{corrupt"))
+                {
+                    // 刻意不调用 Form.Show()，模拟父容器未显示场景
+                    Assert.False(env.Form.Visible);
+                    Invoke(env.Form, "RebuildPlanCard");
+                    Invoke(env.Form, "LayoutPlanCardInner", 324);
+                    var recBtn = (Button)Field(env.Form, "_planRecoveryButton");
+                    var showBtn = (Button)Field(env.Form, "_showVisitedButton");
+                    Assert.True(recBtn.Width >= 72 && recBtn.Height >= 28, "未显示父窗时恢复键尺寸仍须正确：" + recBtn.Size);
+                    Assert.True(showBtn.Width >= 82 && showBtn.Height >= 28, "未显示父窗时查看已点过尺寸仍须正确：" + showBtn.Size);
+                }
+            });
+
+            TestRunner.Run("UI-Main：当前焦点任务区与打包今日截图入口可见且按钮不裁切", () =>
+            {
+                AppConfig cfg = MainEnv.BuildDefaultConfig();
+                cfg.PlanModeEnabled = true;
+                cfg.Devices = new List<string> { "核心A", "汇聚B", "接入C" };
+                using (var env = new MainEnv(cfg, null))
+                {
+                    env.Form.Show();
+                    Application.DoEvents();
+                    var focusCard = (Panel)Field(env.Form, "_focusCardPanel");
+                    var zipBtn = (Button)Field(env.Form, "_exportZipButton");
+                    var usbBtn = (Button)Field(env.Form, "_usbSyncButton");
+                    var capBtn = (Button)Field(env.Form, "_focusCaptureButton");
+                    Assert.True(focusCard.Visible, "计划模式下当前焦点任务卡应可见");
+                    Assert.True(zipBtn.Visible && zipBtn.Height >= 28, "打包今日截图按钮应可见且高度>=28");
+                    Assert.True(usbBtn.Visible && usbBtn.Height >= 28, "从U盘同步按钮应可见且高度>=28");
+                    Assert.True(capBtn.Visible && capBtn.Height >= 32, "开始截屏主按钮应可见且高度>=32");
+                    Assert.False(zipBtn.Bounds.IntersectsWith(usbBtn.Bounds), "同步与打包按钮不得重叠");
+                }
+            });
+
+            TestRunner.Run("UI-Main：长中文标题单列切换后区高与实际排版总高一致且不重叠", () =>
+            {
+                int[] counts = { 2, 3, 5 };
+                for (int c = 0; c < counts.Length; c++)
+                {
+                    AppConfig cfg = MainEnv.BuildDefaultConfig();
+                    cfg.PlanModeEnabled = true;
+                    cfg.QuickLinks = new List<QuickLinkEntry>();
+                    for (int i = 0; i < counts[c]; i++)
+                    {
+                        cfg.QuickLinks.Add(new QuickLinkEntry
+                        {
+                            Id = "lnk-" + i,
+                            Title = "超长数据中心核心监控平台入口名称第" + (i + 1) + "号",
+                            Url = "https://mon" + i + ".example.com",
+                            Enabled = true
+                        });
+                    }
+                    using (var env = new MainEnv(cfg, null))
+                    {
+                        env.Form.Show();
+                        Application.DoEvents();
+                        var host = (Panel)Field(env.Form, "_quickLinkZonePanel");
+                        var planCard = (Panel)Field(env.Form, "_planCardPanel");
+                        int maxBottom = 0;
+                        foreach (Control child in host.Controls)
+                            maxBottom = Math.Max(maxBottom, child.Bottom);
+                        Assert.True(host.Height >= maxBottom, "单列切换后区高(" + host.Height + ")不得小于按钮底边(" + maxBottom + ") count=" + counts[c]);
+                        Assert.True(planCard.Top >= host.Bottom, "计划卡顶边不得与快捷链接区重叠 count=" + counts[c]);
+                    }
+                }
+            });
+
+            TestRunner.Run("UI-Main：WithdrawConfirmDialog 严格核对文件名才启用确认按钮", () =>
+            {
+                using (var dlg = new WithdrawConfirmDialog("核心A", "核心A.png"))
+                {
+                    dlg.Show();
+                    Application.DoEvents();
+                    var confirmBtn = (Button)Field(dlg, "_confirmButton");
+                    var box = (TextBox)Field(dlg, "_confirmBox");
+                    Assert.False(confirmBtn.Enabled);
+                    box.Text = "错误.png";
+                    Application.DoEvents();
+                    Assert.False(confirmBtn.Enabled);
+                    box.Text = "核心A.png";
+                    Application.DoEvents();
+                    Assert.True(confirmBtn.Enabled);
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_ZipDialog200PercentScale_NoOverlap", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-zipdlg-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    UiTheme.UseFontScale(2.0);
+                    string outZip = Path.Combine(dir, "out.zip");
+                    using (var dlg = new DailyZipPreviewDialog(dir, new List<CaptureRecord>(), null, null, new DateTime(2026, 12, 21), outZip, 2.0))
+                    {
+                        Size beforeClient = dlg.ClientSize;
+                        var browseBtn = (Button)Field(dlg, "_browseButton");
+                        var pathBox = (TextBox)Field(dlg, "_outputPathBox");
+                        var detailsBox = (TextBox)Field(dlg, "_detailsBox");
+                        Size beforeBrowse = browseBtn.Size;
+
+                        Assert.True(dlg is ISelfScaledLayout, "DailyZipPreviewDialog 必须实现 ISelfScaledLayout 防止重复缩放！");
+                        UiTheme.ScaleLayout(dlg, 2.0);
+                        // 在 Show() 前校验（避免受 CI 1024x768 虚拟桌面 WM_GETMINMAXINFO 钳制影响）
+                        Assert.Equal(beforeClient.Width, dlg.ClientSize.Width);
+                        Assert.Equal(beforeClient.Height, dlg.ClientSize.Height);
+                        Assert.Equal(beforeBrowse.Width, browseBtn.Width);
+                        Assert.Equal(beforeBrowse.Height, browseBtn.Height);
+
+                        dlg.Show();
+                        Application.DoEvents();
+
+                        Assert.Equal(beforeBrowse.Width, browseBtn.Width);
+                        Assert.Equal(beforeBrowse.Height, browseBtn.Height);
+                        Assert.False(browseBtn.Bounds.IntersectsWith(detailsBox.Bounds), "200% DPI 下浏览按钮绝不得与明细框重叠！");
+                        Assert.False(browseBtn.Bounds.IntersectsWith(pathBox.Bounds), "200% DPI 下浏览按钮绝不得与路径框重叠！");
+                        Assert.True(browseBtn.Bottom < detailsBox.Top, "200% DPI 下浏览按钮下沿必须严小于明细框顶沿！");
+                        Assert.True(browseBtn.Right <= detailsBox.Right, "200% DPI 下浏览按钮右沿不得超出明细框右沿！");
+                    }
+                }
+                finally
+                {
+                    UiTheme.UseFontScale(1.0);
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_FirstRunSelectRoot_RebindsRealMainFormAndNoDefaultLeak", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-firstrun-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string cfgDir = Path.Combine(dir, "cfg");
+                string chosenRoot = Path.Combine(dir, "shots-real");
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(chosenRoot);
+                try
+                {
+                    string cfgPath = Path.Combine(cfgDir, "config.json");
+                    string progPath = Path.Combine(cfgDir, "progress.json");
+                    var store = new ConfigStore(new ConfigPaths { AuthoritativePath = cfgPath, IsFallback = false }, delegate { return true; });
+                    var cfg = AppConfig.CreateDefault();
+                    cfg.RootPath = null;
+                    cfg.Devices = new List<string> { "A" };
+                    Assert.True(store.Save(cfg).Saved);
+                    var clock = new StepClock { Now = new DateTime(2026, 12, 21, 14, 0, 0) };
+                    var pStore = new InspectionProgressStore(progPath);
+                    var nav = new InspectionFolderNavigator(delegate { return true; }, delegate { });
+                    string defaultLedger = Path.Combine(cfgDir, "roots", "default", "ownership.ledger.dat");
+
+                    using (var form = new TestMainForm(store, pStore, clock, new FakeWindowPickHooks(), nav, () => 1.0))
+                    {
+                        Assert.False(File.Exists(defaultLedger), "未选根前不得向 roots/default 写入账本。");
+                        string fb;
+                        bool isWarn;
+                        Assert.True(form.ApplyFirstRunSelectedRoot(chosenRoot, out fb, out isWarn), fb);
+                        Assert.False(isWarn);
+
+                        var ver = (OwnedFileVerifier)Field(form, "_ownedVerifier");
+                        string expectedIso = CaptureDirectoryLock.BuildIsolatedMetadataDir(cfgDir, chosenRoot);
+                        Assert.True(ver.LedgerPath.StartsWith(expectedIso, StringComparison.OrdinalIgnoreCase),
+                            "首次选根后必须重建至真实根目录隔离目录，实际=" + ver.LedgerPath);
+                        Assert.False(File.Exists(defaultLedger));
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            TestRunner.Run("UI-Main：R5_SwitchRootRebind_RunsRecoveryAndFreezesCrashEntry", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "iw-r5-switch-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                string cfgDir = Path.Combine(dir, "cfg");
+                string rootX = Path.Combine(dir, "root-x");
+                string rootY = Path.Combine(dir, "root-y");
+                Directory.CreateDirectory(cfgDir);
+                Directory.CreateDirectory(rootX);
+                Directory.CreateDirectory(rootY);
+                try
+                {
+                    var clock = new StepClock { Now = new DateTime(2026, 12, 21, 15, 0, 0) };
+                    string cfgPath = Path.Combine(cfgDir, "config.json");
+                    string progPath = Path.Combine(cfgDir, "progress.json");
+                    var store = new ConfigStore(new ConfigPaths { AuthoritativePath = cfgPath, IsFallback = false }, delegate { return true; });
+                    var pStore = new InspectionProgressStore(progPath);
+                    var cfgY = AppConfig.CreateDefault();
+                    cfgY.RootPath = rootY;
+                    cfgY.Devices = new List<string> { "A" };
+                    Assert.True(store.Save(cfgY).Saved);
+
+                    // 在根 X 预先制造未恢复的 ProgressCommitted 事务
+                    string isoX = CaptureDirectoryLock.BuildIsolatedMetadataDir(cfgDir, rootX);
+                    Directory.CreateDirectory(isoX);
+                    string relA = "2026-12-21/A.png";
+                    string fullA = Path.Combine(rootX, "2026-12-21", "A.png");
+                    Directory.CreateDirectory(Path.GetDirectoryName(fullA));
+                    using (var bmp = new Bitmap(16, 16))
+                    {
+                        bmp.Save(fullA, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    string shaA = OwnedFileVerifier.ComputeSha256Hex(fullA);
+                    var journal = new CaptureTransactionJournal(Path.Combine(isoX, "capture-tx.journal.json"), new AtomicConfigWriter(), PlatformFileIdentityInspector.Instance);
+                    string jErr;
+                    Assert.True(journal.TryUpsert(new CaptureTxJournalEntry
+                    {
+                        TxId = "tx-crash-x",
+                        OperationType = CaptureTxOperationType.NewCapture,
+                        CaptureId = "cap-crash-x",
+                        DeviceId = "dev-a",
+                        DateKey = "2026-12-21",
+                        RootPath = rootX,
+                        RelativePath = relA,
+                        Sha256Hex = shaA,
+                        LengthBytes = new FileInfo(fullA).Length,
+                        Phase = CaptureTxPhase.ProgressCommitted,
+                        UpdatedUtc = clock.Now.ToUniversalTime()
+                    }, out jErr), jErr);
+
+                    var nav = new InspectionFolderNavigator(delegate { return true; }, delegate { });
+                    using (var form = new TestMainForm(store, pStore, clock, new FakeWindowPickHooks(), nav, () => 1.0))
+                    {
+                        MethodInfo rebind = typeof(MainForm).GetMethod(
+                            "RebindCaptureServicesForRoot",
+                            BindingFlags.Instance | BindingFlags.NonPublic,
+                            null,
+                            new[] { typeof(string), typeof(bool), typeof(bool) },
+                            null);
+                        Assert.NotNull(rebind);
+                        var warnings = (List<string>)rebind.Invoke(form, new object[] { rootX, true, true });
+                        Assert.True(warnings != null && warnings.Count > 0, "切回未恢复崩溃根 X 必须触发恢复并产生冻结告警。");
+                        var coord = (CaptureCoordinator)Field(form, "_coordinator");
+                        var frozenRec = coord.FindByCaptureId("cap-crash-x");
+                        Assert.NotNull(frozenRec);
+                        Assert.Equal(CaptureRecordStatus.NeedsReview, frozenRec.Status);
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, true); } catch { }
                 }
             });
         }

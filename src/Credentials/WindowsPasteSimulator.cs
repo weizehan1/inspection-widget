@@ -8,10 +8,25 @@ namespace InspectionWidget.Credentials
 {
     public sealed class WindowsPasteSimulator : IPasteSimulator
     {
+        public Func<IntPtr> ForegroundWindowProvider { get; set; }
+        public Func<uint> ClipboardSequenceProvider { get; set; }
+        public Action ModifierWaiter { get; set; }
+        public Func<bool> SendCtrlVOverride { get; set; }
+
         public bool TryPaste(out string error)
         {
+            return TryPasteWithGuard(IntPtr.Zero, 0, false, out error);
+        }
+
+        /// <summary>
+        /// P0-03 安全粘贴：等待修饰键释放后、真正发送 Ctrl+V 之前，
+        /// 严格复核前台目标窗口句柄与剪贴板序列号（GetClipboardSequenceNumber），
+        /// 任何失配立即中止并提示，绝不误发到错误窗口或粘贴非预期内容。
+        /// </summary>
+        public bool TryPasteWithGuard(IntPtr expectedForegroundHwnd, uint expectedClipboardSeq, bool enforceGuard, out string error)
+        {
             error = null;
-            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT && SendCtrlVOverride == null)
             {
                 error = "仅支持在 Windows 上自动粘贴。";
                 return false;
@@ -19,7 +34,44 @@ namespace InspectionWidget.Credentials
 
             try
             {
-                WaitOrReleaseModifiers();
+                if (ModifierWaiter != null)
+                    ModifierWaiter();
+                else
+                    WaitOrReleaseModifiers();
+
+                if (enforceGuard)
+                {
+                    if (expectedForegroundHwnd == IntPtr.Zero)
+                    {
+                        error = "未能获取目标前台窗口句柄，为防误输凭据已中止自动粘贴。";
+                        return false;
+                    }
+                    IntPtr currentHwnd = ForegroundWindowProvider != null
+                        ? ForegroundWindowProvider()
+                        : NativeMethods.GetForegroundWindow();
+                    if (currentHwnd != expectedForegroundHwnd)
+                    {
+                        error = "前台目标窗口已切换，为防误输凭据已中止自动粘贴。";
+                        return false;
+                    }
+
+                    if (expectedClipboardSeq == 0)
+                    {
+                        error = "未能获取剪贴板代次序列号，为防粘贴错误内容已中止自动粘贴。";
+                        return false;
+                    }
+                    uint currentSeq = ClipboardSequenceProvider != null
+                        ? ClipboardSequenceProvider()
+                        : NativeMethods.GetClipboardSequenceNumber();
+                    if (currentSeq != expectedClipboardSeq)
+                    {
+                        error = "剪贴板内容已被修改，为防粘贴错误内容已中止自动粘贴。";
+                        return false;
+                    }
+                }
+
+                if (SendCtrlVOverride != null)
+                    return SendCtrlVOverride();
 
                 var inputs = new List<NativeMethods.INPUT>(4);
                 inputs.Add(KeyInput(NativeMethods.VK_CONTROL, false));

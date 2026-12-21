@@ -63,10 +63,14 @@ namespace InspectionWidget.Config
             fields.Add("    \"AutoClearClipboard\": " + BoolJson(config.AutoClearClipboard));
             fields.Add("    \"IsDeviceCollapsed\": " + BoolJson(config.IsDeviceCollapsed));
             fields.Add("    \"IsCredentialCollapsed\": " + BoolJson(config.IsCredentialCollapsed));
-            // v1.1.0：普通交换和完整备份都携带链接、计划开关与显示方式，但不携带每日进度/凭据正文。
+            // v1.1.0/v2.0.0：普通交换和完整备份都携带链接（含稳定 ID）、计划开关、显示方式、减少动效、隐私模式；
+            // 排除凭据模式下去除 DeviceBindings.LinkedCredentialId，避免泄露凭据引用。
             fields.Add("    \"QuickLinks\": " + QuickLinksJson(config.QuickLinks));
             fields.Add("    \"PlanModeEnabled\": " + BoolJson(config.PlanModeEnabled));
             fields.Add("    \"HideVisitedDevices\": " + BoolJson(config.HideVisitedDevices));
+            fields.Add("    \"ReduceMotion\": " + BoolJson(config.ReduceMotion));
+            fields.Add("    \"PrivacyMode\": " + BoolJson(config.PrivacyMode));
+            fields.Add("    \"DeviceBindings\": " + DeviceBindingsJson(config.DeviceBindings, credentialMode == ConfigJsonReader.CredentialModeDpapi));
 
             if (credentialMode == ConfigJsonReader.CredentialModeDpapi)
             {
@@ -257,6 +261,28 @@ namespace InspectionWidget.Config
                 else
                 {
                     plan.SettingChanges.Add("已点过设备显示方式：保留当前值（源文件未提供）");
+                }
+
+                if (document.Has("ReduceMotion"))
+                {
+                    result.ReduceMotion = source.ReduceMotion;
+                    plan.SettingChanges.Add("减少动效：采用源文件中的值");
+                    AddSource(plan, document, "ReduceMotion");
+                }
+                if (document.Has("PrivacyMode"))
+                {
+                    result.PrivacyMode = source.PrivacyMode;
+                    plan.SettingChanges.Add("回看条隐私模式：采用源文件中的值");
+                    AddSource(plan, document, "PrivacyMode");
+                }
+                if (document.Has("DeviceBindings"))
+                {
+                    bool includeCredRefs = document.CredentialsPresent && options.ReplaceCredentials;
+                    result.DeviceBindings = CloneDeviceBindings(source.DeviceBindings, includeCredRefs);
+                    plan.SettingChanges.Add("设备关联引用：采用源文件中的值（"
+                        + result.DeviceBindings.Count + " 条"
+                        + (includeCredRefs ? "）" : "，已剥离凭据关联）"));
+                    AddSource(plan, document, "DeviceBindings");
                 }
 
                 if (document.CredentialsPresent && options.ReplaceCredentials)
@@ -524,6 +550,7 @@ namespace InspectionWidget.Config
                 else usable++;
                 credentials.Add(new CredentialEntry
                 {
+                    Id = entry.Id,
                     Title = entry.Title,
                     EncryptedSecret = entry.EncryptedSecret ?? string.Empty,
                     Hotkey = entry.Hotkey,
@@ -544,6 +571,7 @@ namespace InspectionWidget.Config
                 if (entry == null) continue;
                 result.Add(new CredentialEntry
                 {
+                    Id = entry.Id,
                     Title = entry.Title,
                     EncryptedSecret = entry.EncryptedSecret,
                     Hotkey = entry.Hotkey,
@@ -577,6 +605,22 @@ namespace InspectionWidget.Config
             return json.ToString();
         }
 
+        private static List<DeviceBindingEntry> CloneDeviceBindings(List<DeviceBindingEntry> source, bool includeCredentialRef)
+        {
+            var result = new List<DeviceBindingEntry>();
+            if (source == null) return result;
+            for (int i = 0; i < source.Count; i++)
+            {
+                DeviceBindingEntry b = source[i];
+                if (b == null) continue;
+                var copy = b.Clone();
+                if (!includeCredentialRef)
+                    copy.LinkedCredentialId = null;
+                result.Add(copy);
+            }
+            return result;
+        }
+
         private static string QuickLinksJson(IList<QuickLinkEntry> links)
         {
             var parts = new List<string>();
@@ -586,9 +630,33 @@ namespace InspectionWidget.Config
                 {
                     QuickLinkEntry entry = links[i];
                     if (entry == null) continue;
-                    parts.Add("{\"Title\": \"" + JsonEscape(entry.Title ?? string.Empty)
+                    string idPart = !string.IsNullOrEmpty(entry.Id)
+                        ? "\"Id\": \"" + JsonEscape(entry.Id) + "\", "
+                        : string.Empty;
+                    parts.Add("{" + idPart + "\"Title\": \"" + JsonEscape(entry.Title ?? string.Empty)
                         + "\", \"Url\": \"" + JsonEscape(entry.Url ?? string.Empty)
                         + "\", \"Enabled\": " + BoolJson(entry.Enabled) + "}");
+                }
+            }
+            return "[" + string.Join(", ", parts.ToArray()) + "]";
+        }
+
+        private static string DeviceBindingsJson(IList<DeviceBindingEntry> bindings, bool includeCredentialRef)
+        {
+            var parts = new List<string>();
+            if (bindings != null)
+            {
+                for (int i = 0; i < bindings.Count; i++)
+                {
+                    DeviceBindingEntry b = bindings[i];
+                    if (b == null) continue;
+                    var fields = new List<string>();
+                    if (!string.IsNullOrEmpty(b.DeviceId))
+                        fields.Add("\"DeviceId\": \"" + JsonEscape(b.DeviceId) + "\"");
+                    fields.Add("\"DeviceName\": \"" + JsonEscape(b.DeviceName ?? string.Empty) + "\"");
+                    fields.Add("\"LinkedQuickLinkId\": " + NullableStringJson(b.LinkedQuickLinkId));
+                    fields.Add("\"LinkedCredentialId\": " + NullableStringJson(includeCredentialRef ? b.LinkedCredentialId : null));
+                    parts.Add("{" + string.Join(", ", fields.ToArray()) + "}");
                 }
             }
             return "[" + string.Join(", ", parts.ToArray()) + "]";
@@ -602,7 +670,10 @@ namespace InspectionWidget.Config
             {
                 if (i > 0) json.Append(", ");
                 CredentialEntry entry = credentials[i];
-                json.Append("{\"Title\": \"").Append(JsonEscape(entry.Title ?? string.Empty))
+                json.Append('{');
+                if (!string.IsNullOrEmpty(entry.Id))
+                    json.Append("\"Id\": \"").Append(JsonEscape(entry.Id)).Append("\", ");
+                json.Append("\"Title\": \"").Append(JsonEscape(entry.Title ?? string.Empty))
                     .Append("\", \"EncryptedSecret\": \"")
                     .Append(JsonEscape(entry.EncryptedSecret ?? string.Empty)).Append('"');
                 if (!string.IsNullOrEmpty(entry.Hotkey))

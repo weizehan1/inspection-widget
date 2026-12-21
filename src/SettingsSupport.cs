@@ -32,9 +32,20 @@ namespace InspectionWidget
                 FolderNamePattern = source.FolderNamePattern,
                 TrayHintShown = source.TrayHintShown,
                 QuickLinks = QuickLinkCloner.CloneList(source.QuickLinks),
+                DeviceBindings = new List<DeviceBindingEntry>(),
                 PlanModeEnabled = source.PlanModeEnabled,
-                HideVisitedDevices = source.HideVisitedDevices
+                HideVisitedDevices = source.HideVisitedDevices,
+                ReduceMotion = source.ReduceMotion,
+                PrivacyMode = source.PrivacyMode
             };
+            if (source.DeviceBindings != null)
+            {
+                foreach (DeviceBindingEntry binding in source.DeviceBindings)
+                {
+                    if (binding != null)
+                        copy.DeviceBindings.Add(binding.Clone());
+                }
+            }
             if (source.Credentials != null)
             {
                 foreach (CredentialEntry entry in source.Credentials)
@@ -42,6 +53,7 @@ namespace InspectionWidget
                     if (entry == null) continue;
                     copy.Credentials.Add(new CredentialEntry
                     {
+                        Id = entry.Id,
                         Title = entry.Title,
                         EncryptedSecret = entry.EncryptedSecret,
                         Hotkey = entry.Hotkey,
@@ -63,6 +75,7 @@ namespace InspectionWidget
 
         public sealed class RowInput
         {
+            public string Id;
             public string Title;
             public string OriginalSecret;
             public string Hotkey;
@@ -252,11 +265,49 @@ namespace InspectionWidget
             bool hideVisitedDevices,
             ICredentialProtector protector)
         {
+            return Build(
+                working,
+                devices,
+                credentialInputs,
+                quickLinks,
+                working != null ? working.DeviceBindings : null,
+                rootPath,
+                usbSyncRootPath,
+                folderPattern,
+                autoClearClipboard,
+                uiScalePercent,
+                captureMode,
+                planModeEnabled,
+                hideVisitedDevices,
+                working != null && working.ReduceMotion,
+                working != null && working.PrivacyMode,
+                protector);
+        }
+
+        public static Outcome Build(
+            AppConfig working,
+            List<string> devices,
+            List<CredentialRowCollector.RowInput> credentialInputs,
+            IList<QuickLinkEntry> quickLinks,
+            IList<DeviceBindingEntry> deviceBindings,
+            string rootPath,
+            string usbSyncRootPath,
+            string folderPattern,
+            bool autoClearClipboard,
+            int uiScalePercent,
+            CaptureMode captureMode,
+            bool planModeEnabled,
+            bool hideVisitedDevices,
+            bool reduceMotion,
+            bool privacyMode,
+            ICredentialProtector protector)
+        {
             return BuildCore(
                 working,
                 devices,
                 credentialInputs,
                 quickLinks,
+                deviceBindings,
                 true,
                 rootPath,
                 usbSyncRootPath,
@@ -266,6 +317,8 @@ namespace InspectionWidget
                 captureMode,
                 planModeEnabled,
                 hideVisitedDevices,
+                reduceMotion,
+                privacyMode,
                 protector,
                 2,
                 3);
@@ -285,6 +338,49 @@ namespace InspectionWidget
             CaptureMode captureMode,
             bool planModeEnabled,
             bool hideVisitedDevices,
+            ICredentialProtector protector,
+            int linksGroup,
+            int storageGroup)
+        {
+            return BuildCore(
+                working,
+                devices,
+                credentialInputs,
+                quickLinks,
+                working != null ? working.DeviceBindings : null,
+                validateQuickLinks,
+                rootPath,
+                usbSyncRootPath,
+                folderPattern,
+                autoClearClipboard,
+                uiScalePercent,
+                captureMode,
+                planModeEnabled,
+                hideVisitedDevices,
+                working != null && working.ReduceMotion,
+                working != null && working.PrivacyMode,
+                protector,
+                linksGroup,
+                storageGroup);
+        }
+
+        private static Outcome BuildCore(
+            AppConfig working,
+            List<string> devices,
+            List<CredentialRowCollector.RowInput> credentialInputs,
+            IList<QuickLinkEntry> quickLinks,
+            IList<DeviceBindingEntry> deviceBindings,
+            bool validateQuickLinks,
+            string rootPath,
+            string usbSyncRootPath,
+            string folderPattern,
+            bool autoClearClipboard,
+            int uiScalePercent,
+            CaptureMode captureMode,
+            bool planModeEnabled,
+            bool hideVisitedDevices,
+            bool reduceMotion,
+            bool privacyMode,
             ICredentialProtector protector,
             int linksGroup,
             int storageGroup)
@@ -369,6 +465,9 @@ namespace InspectionWidget
                 bool newSecretEntered = !string.IsNullOrEmpty(input.NewPlainText);
                 credentials.Add(new CredentialEntry
                 {
+                    Id = !string.IsNullOrWhiteSpace(input.Id)
+                        ? input.Id
+                        : "crd-" + Guid.NewGuid().ToString("N").Substring(0, 12),
                     Title = input.Title,
                     EncryptedSecret = secret,
                     Hotkey = normalizedHotkey,
@@ -428,6 +527,15 @@ namespace InspectionWidget
             result.Devices = new List<string>(devices);
             result.Credentials = credentials;
             result.QuickLinks = normalizedLinks;
+            result.DeviceBindings = new List<DeviceBindingEntry>();
+            if (deviceBindings != null)
+            {
+                for (int i = 0; i < deviceBindings.Count; i++)
+                {
+                    if (deviceBindings[i] != null)
+                        result.DeviceBindings.Add(deviceBindings[i].Clone());
+                }
+            }
             result.RootPath = rootPath;
             result.UsbSyncRootPath = normalizedUsbRoot;
             result.FolderNamePattern = folderPattern;
@@ -436,6 +544,9 @@ namespace InspectionWidget
             result.CaptureMode = captureMode;
             result.PlanModeEnabled = planModeEnabled;
             result.HideVisitedDevices = hideVisitedDevices;
+            result.ReduceMotion = reduceMotion;
+            result.PrivacyMode = privacyMode;
+            result.EnsureStableIds();
             if (result.LastDevice != null)
             {
                 bool found = false;

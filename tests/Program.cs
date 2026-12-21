@@ -7,6 +7,11 @@ namespace InspectionWidget.Tests
     {
         private static int Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0] == "--tx-worker")
+                return Round2RemediationTests.RunTxWorkerProcess(args);
+            if (args != null && args.Length > 0 && args[0] == "--r3-kill")
+                return Round3CounterexampleTests.RunKillWorker(args);
+
             bool windowsUiRequested = Array.IndexOf(args ?? new string[0], "--windows-ui") >= 0;
 
             DeviceNameValidatorTests.RunAll();
@@ -42,6 +47,15 @@ namespace InspectionWidget.Tests
             SchemeBIntegrationTests.RunAll();
             InspectionFileTransferServiceTests.RunAll();
             HotkeySpecTests.RunAll();
+            LayoutMetricsTests.RunAll();
+            SettingsPerformanceTests.RunAll();
+            CaptureTransactionTests.RunAll();
+            EnterpriseWorkflowTests.RunAll();
+            Round2RemediationTests.RunAll();
+            Round3CounterexampleTests.RunAll();
+            Round4CounterexampleTests.RunAll();
+            Round5CounterexampleTests.RunAll();
+            Round6CounterexampleTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)

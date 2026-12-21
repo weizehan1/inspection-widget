@@ -23,7 +23,8 @@ namespace InspectionWidget.Config
         /// <summary>完整路径长度上限：须 &lt; 260，即最长 259。</summary>
         public const int MaxFullPathLength = 259;
 
-        public static string Validate(string name, IReadOnlyList<string> existing)
+        /// <summary>单条名称格式校验（不含列表查重，O(len)）。</summary>
+        public static string ValidateFormat(string name)
         {
             if (string.IsNullOrWhiteSpace(name))
                 return "设备名不能为空。";
@@ -48,6 +49,15 @@ namespace InspectionWidget.Config
             if (ReservedNames.Contains(mainName))
                 return "设备名不能使用 Windows 保留名（如 CON、PRN、NUL、COM1、LPT1）。";
 
+            return null;
+        }
+
+        public static string Validate(string name, IReadOnlyList<string> existing)
+        {
+            string formatError = ValidateFormat(name);
+            if (formatError != null)
+                return formatError;
+
             if (existing != null)
             {
                 for (int i = 0; i < existing.Count; i++)
@@ -60,25 +70,64 @@ namespace InspectionWidget.Config
             return null;
         }
 
-        /// <summary>整表校验：逐个合法性 + 列表内部（含大小写不敏感）重名，返回第一个错误。</summary>
-        public static string ValidateAll(IReadOnlyList<string> names)
+        /// <summary>
+        /// O(n) 两遍哈希计数整表校验（保留空白行策略、首错行顺序、保留名与不区分大小写查重）。
+        /// </summary>
+        public static string ValidateAllWithIndex(
+            IReadOnlyList<string> names,
+            bool allowBlank,
+            out int errorIndex)
         {
+            errorIndex = -1;
             if (names == null)
                 return "设备列表为空。";
 
+            // 第一遍：OrdinalIgnoreCase 计数表（仅统计非空白名）
+            var counts = new Dictionary<string, int>(names.Count, StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < names.Count; i++)
             {
-                var others = new List<string>();
-                for (int j = 0; j < names.Count; j++)
+                string name = names[i];
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+                int c;
+                counts.TryGetValue(name, out c);
+                counts[name] = c + 1;
+            }
+
+            // 第二遍：按行序返回首个格式错误或重名错误
+            for (int i = 0; i < names.Count; i++)
+            {
+                string name = names[i];
+                if (string.IsNullOrWhiteSpace(name))
                 {
-                    if (j != i)
-                        others.Add(names[j]);
+                    if (allowBlank)
+                        continue;
+                    errorIndex = i;
+                    return "设备名不能为空。";
                 }
-                string error = Validate(names[i], others);
-                if (error != null)
-                    return error;
+
+                string formatError = ValidateFormat(name);
+                if (formatError != null)
+                {
+                    errorIndex = i;
+                    return formatError;
+                }
+
+                int c;
+                if (counts.TryGetValue(name, out c) && c > 1)
+                {
+                    errorIndex = i;
+                    return "已有同名设备（设备名不区分大小写）。";
+                }
             }
             return null;
+        }
+
+        /// <summary>整表校验：逐个合法性 + 列表内部（含大小写不敏感）重名，返回第一个错误。</summary>
+        public static string ValidateAll(IReadOnlyList<string> names)
+        {
+            int ignored;
+            return ValidateAllWithIndex(names, false, out ignored);
         }
 
         /// <summary>

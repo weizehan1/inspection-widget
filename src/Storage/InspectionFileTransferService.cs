@@ -16,17 +16,6 @@ namespace InspectionWidget.Storage
         Error = 5
     }
 
-    public sealed class ClipboardCopyResult
-    {
-        public bool Success;
-        public int CopiedFileCount;
-        public int CopiedDirectoryCount;
-        public int SkippedInvalidCount;
-        public string TargetDirectory;
-        public string SampleSavedFilePath;
-        public string Error;
-    }
-
     public sealed class UsbSyncResult
     {
         public UsbSyncStatus Status;
@@ -39,7 +28,7 @@ namespace InspectionWidget.Storage
     }
 
     /// <summary>
-    /// 剪贴板文件/文件夹存入今日巡检目录，以及 U盘巡检目录增量同步服务。
+    /// U盘巡检目录增量同步服务（从 U盘当日目录同步至本地截图根目录）。
     /// </summary>
     public sealed class InspectionFileTransferService
     {
@@ -51,186 +40,6 @@ namespace InspectionWidget.Storage
             if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB))
                 return false;
             return IsSameOrSubPath(pathA, pathB) || IsSameOrSubPath(pathB, pathA);
-        }
-
-        public ClipboardCopyResult CopyClipboardItems(
-            IEnumerable<string> sourcePaths,
-            string targetRootPath,
-            string folderPattern,
-            DateTime date)
-        {
-            if (string.IsNullOrWhiteSpace(targetRootPath))
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    Error = "尚未设置截图保存根目录。"
-                };
-            }
-            if (sourcePaths == null)
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    Error = "剪贴板中没有文件或文件夹。"
-                };
-            }
-
-            string targetDir;
-            try
-            {
-                targetDir = ResolveTodayDirectory(targetRootPath, folderPattern, date);
-            }
-            catch (Exception ex)
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    Error = "目标目录路径无效：" + ex.Message
-                };
-            }
-
-            var validFiles = new List<string>();
-            var validDirs = new List<string>();
-            int skippedInvalid = 0;
-
-            foreach (string rawPath in sourcePaths)
-            {
-                if (string.IsNullOrWhiteSpace(rawPath))
-                {
-                    skippedInvalid++;
-                    continue;
-                }
-                string path = rawPath.Trim();
-                try
-                {
-                    if (File.Exists(path))
-                    {
-                        validFiles.Add(path);
-                    }
-                    else if (Directory.Exists(path))
-                    {
-                        validDirs.Add(path);
-                    }
-                    else
-                    {
-                        skippedInvalid++;
-                    }
-                }
-                catch
-                {
-                    skippedInvalid++;
-                }
-            }
-
-            if (validFiles.Count == 0 && validDirs.Count == 0)
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    SkippedInvalidCount = skippedInvalid,
-                    TargetDirectory = targetDir,
-                    Error = "剪贴板中没有可复制的文件或文件夹。"
-                };
-            }
-
-            for (int i = 0; i < validDirs.Count; i++)
-            {
-                string srcDir = validDirs[i];
-                if (IsReparsePoint(srcDir))
-                {
-                    return new ClipboardCopyResult
-                    {
-                        Success = false,
-                        SkippedInvalidCount = skippedInvalid,
-                        TargetDirectory = targetDir,
-                        Error = "不能复制符号链接或目录联接点，请复制真实文件夹。"
-                    };
-                }
-                if (IsSameOrSubPath(srcDir, targetDir))
-                {
-                    return new ClipboardCopyResult
-                    {
-                        Success = false,
-                        SkippedInvalidCount = skippedInvalid,
-                        TargetDirectory = targetDir,
-                        Error = "不能把目标目录自身或上级目录复制到今日目录中。"
-                    };
-                }
-            }
-
-            try
-            {
-                Directory.CreateDirectory(targetDir);
-            }
-            catch (Exception ex)
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    SkippedInvalidCount = skippedInvalid,
-                    TargetDirectory = targetDir,
-                    Error = "无法创建今日巡检目录：" + ex.Message
-                };
-            }
-
-            int copiedFiles = 0;
-            int copiedDirs = 0;
-            string sampleSavedPath = null;
-
-            try
-            {
-                for (int i = 0; i < validFiles.Count; i++)
-                {
-                    string src = validFiles[i];
-                    string fileName = Path.GetFileName(src);
-                    if (string.IsNullOrEmpty(fileName))
-                    {
-                        skippedInvalid++;
-                        continue;
-                    }
-                    string saved = CopyFileAtomicallyToUniquePath(src, targetDir, fileName);
-                    if (sampleSavedPath == null)
-                        sampleSavedPath = saved;
-                    copiedFiles++;
-                }
-
-                for (int i = 0; i < validDirs.Count; i++)
-                {
-                    string srcDir = validDirs[i];
-                    string normalizedSrc = NormalizeFullPath(srcDir);
-                    string dirName = Path.GetFileName(normalizedSrc);
-                    if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == "..")
-                        dirName = "folder";
-                    string destDir = AllocateUniqueDirectoryPath(targetDir, dirName);
-                    CopyDirectoryRecursively(srcDir, destDir, targetDir, 0, ref sampleSavedPath);
-                    copiedDirs++;
-                }
-            }
-            catch (Exception ex)
-            {
-                return new ClipboardCopyResult
-                {
-                    Success = false,
-                    CopiedFileCount = copiedFiles,
-                    CopiedDirectoryCount = copiedDirs,
-                    SkippedInvalidCount = skippedInvalid,
-                    TargetDirectory = targetDir,
-                    SampleSavedFilePath = sampleSavedPath,
-                    Error = "复制失败：" + ex.Message
-                };
-            }
-
-            return new ClipboardCopyResult
-            {
-                Success = true,
-                CopiedFileCount = copiedFiles,
-                CopiedDirectoryCount = copiedDirs,
-                SkippedInvalidCount = skippedInvalid,
-                TargetDirectory = targetDir,
-                SampleSavedFilePath = sampleSavedPath,
-                Error = null
-            };
         }
 
         public UsbSyncResult SyncFromUsb(
@@ -446,43 +255,6 @@ namespace InspectionWidget.Storage
             }
         }
 
-        private static void CopyDirectoryRecursively(
-            string sourceDir,
-            string destDir,
-            string destRoot,
-            int depth,
-            ref string sampleSavedPath)
-        {
-            if (depth > MaxRecursionDepth)
-                throw new IOException("目录嵌套层级过深，已中止复制。");
-            EnsurePathWithinLimit(destDir, true);
-
-            string[] files = Directory.GetFiles(sourceDir);
-            string[] subDirs = Directory.GetDirectories(sourceDir);
-            Directory.CreateDirectory(destDir);
-
-            for (int i = 0; i < files.Length; i++)
-            {
-                string fileName = Path.GetFileName(files[i]);
-                if (string.IsNullOrEmpty(fileName))
-                    continue;
-                string saved = CopyFileAtomicallyToUniquePath(files[i], destDir, fileName);
-                if (sampleSavedPath == null)
-                    sampleSavedPath = saved;
-            }
-
-            for (int i = 0; i < subDirs.Length; i++)
-            {
-                string subDir = subDirs[i];
-                if (IsReparsePoint(subDir) || IsSameOrSubPath(subDir, destRoot))
-                    continue;
-                string dirName = Path.GetFileName(TrimTrailingSeparators(subDir));
-                if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == "..")
-                    continue;
-                CopyDirectoryRecursively(subDir, Path.Combine(destDir, dirName), destRoot, depth + 1, ref sampleSavedPath);
-            }
-        }
-
         private static void SyncDirectoryIncremental(
             string sourceDir,
             string destDir,
@@ -524,7 +296,8 @@ namespace InspectionWidget.Storage
                 if (IsReparsePoint(subDir) || IsSameOrSubPath(subDir, destRoot))
                     continue;
                 string dirName = Path.GetFileName(TrimTrailingSeparators(subDir));
-                if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == "..")
+                if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == ".."
+                    || string.Equals(dirName, CaptureTransactionStore.WithdrawnFolderName, StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 string destSubDir = Path.Combine(destDir, dirName);

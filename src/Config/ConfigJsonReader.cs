@@ -201,7 +201,8 @@ namespace InspectionWidget.Config
                 "Devices", "Credentials", "RootPath", "UsbSyncRootPath", "FolderNamePattern", "CaptureMode",
                 "UiScalePercent", "AutoClearClipboard", "IsDeviceCollapsed",
                 "IsCredentialCollapsed", "LastDevice", "WindowLeft", "WindowTop", "TrayHintShown",
-                "QuickLinks", "PlanModeEnabled", "HideVisitedDevices"
+                "QuickLinks", "PlanModeEnabled", "HideVisitedDevices",
+                "ReduceMotion", "PrivacyMode", "DeviceBindings"
             };
             if ((unknown = FindUnknown(configObject, allowedConfig)) != null)
             {
@@ -638,7 +639,89 @@ namespace InspectionWidget.Config
                 doc.FieldSources["QuickLinks"] = "源文件";
             }
 
+            if (source.TryGetValue("ReduceMotion", out value))
+            {
+                bool? flag = AsBool(value);
+                if (!flag.HasValue)
+                {
+                    error = "ReduceMotion 必须是布尔值。";
+                    return false;
+                }
+                config.ReduceMotion = flag.Value;
+                doc.PresentFields.Add("ReduceMotion");
+                doc.FieldSources["ReduceMotion"] = "源文件";
+            }
+
+            if (source.TryGetValue("PrivacyMode", out value))
+            {
+                bool? flag = AsBool(value);
+                if (!flag.HasValue)
+                {
+                    error = "PrivacyMode 必须是布尔值。";
+                    return false;
+                }
+                config.PrivacyMode = flag.Value;
+                doc.PresentFields.Add("PrivacyMode");
+                doc.FieldSources["PrivacyMode"] = "源文件";
+            }
+
+            if (source.TryGetValue("DeviceBindings", out value))
+            {
+                List<DeviceBindingEntry> bindings;
+                if (!TryReadDeviceBindings(value, out bindings, out error))
+                    return false;
+                config.DeviceBindings = bindings;
+                doc.PresentFields.Add("DeviceBindings");
+                doc.FieldSources["DeviceBindings"] = "源文件";
+            }
+
             return true;
+        }
+
+        private static bool TryReadDeviceBindings(object value,
+            out List<DeviceBindingEntry> result, out string error)
+        {
+            result = new List<DeviceBindingEntry>();
+            error = null;
+            if (value == null || value == JsonNull.Value)
+                return true;
+            var array = value as List<object>;
+            if (array == null)
+            {
+                error = "DeviceBindings 必须是数组或 null。";
+                return false;
+            }
+            for (int i = 0; i < array.Count; i++)
+            {
+                var item = array[i] as Dictionary<string, object>;
+                if (item == null)
+                {
+                    error = "DeviceBindings 第 " + (i + 1) + " 项必须是对象。";
+                    return false;
+                }
+                string unknown = FindUnknown(item, new[] { "DeviceId", "DeviceName", "LinkedQuickLinkId", "LinkedCredentialId" });
+                if (unknown != null)
+                {
+                    error = "DeviceBindings 第 " + (i + 1) + " 项包含未知字段：" + unknown;
+                    return false;
+                }
+                result.Add(new DeviceBindingEntry
+                {
+                    DeviceId = ReadOptionalString(item, "DeviceId"),
+                    DeviceName = ReadOptionalString(item, "DeviceName"),
+                    LinkedQuickLinkId = ReadOptionalString(item, "LinkedQuickLinkId"),
+                    LinkedCredentialId = ReadOptionalString(item, "LinkedCredentialId")
+                });
+            }
+            return true;
+        }
+
+        private static string ReadOptionalString(Dictionary<string, object> dict, string key)
+        {
+            object val;
+            if (dict.TryGetValue(key, out val) && val != null && val != JsonNull.Value)
+                return val as string;
+            return null;
         }
 
         /// <summary>v1.1.0 新增可选字段：链接列表可空，条目结构损坏在导入预览阶段拒绝。</summary>
@@ -674,13 +757,14 @@ namespace InspectionWidget.Config
                     error = "快捷链接第 " + (i + 1) + " 项必须是对象。";
                     return false;
                 }
-                string unknown = FindUnknown(item, new[] { "Title", "Url", "Enabled" });
+                string unknown = FindUnknown(item, new[] { "Id", "Title", "Url", "Enabled" });
                 if (unknown != null)
                 {
                     error = "快捷链接第 " + (i + 1) + " 项包含未知字段：" + unknown;
                     return false;
                 }
                 object field;
+                string id = ReadOptionalString(item, "Id");
                 string title = null;
                 string url = null;
                 if (item.TryGetValue("Title", out field) && field != null && field != JsonNull.Value)
@@ -712,7 +796,7 @@ namespace InspectionWidget.Config
                     }
                     enabled = flag.Value;
                 }
-                result.Add(new QuickLinkEntry { Title = title, Url = url, Enabled = enabled });
+                result.Add(new QuickLinkEntry { Id = id, Title = title, Url = url, Enabled = enabled });
             }
             return true;
         }
@@ -770,7 +854,7 @@ namespace InspectionWidget.Config
                     error = "凭据列表第 " + (i + 1) + " 项必须是对象。";
                     return false;
                 }
-                string unknown = FindUnknown(entryObject, new[] { "Title", "EncryptedSecret", "Hotkey" });
+                string unknown = FindUnknown(entryObject, new[] { "Id", "Title", "EncryptedSecret", "Hotkey" });
                 if (unknown != null)
                 {
                     error = "凭据列表第 " + (i + 1) + " 项包含未知字段：" + unknown;
@@ -825,7 +909,8 @@ namespace InspectionWidget.Config
                         return false;
                     }
                 }
-                list.Add(new CredentialEntry { Title = title, EncryptedSecret = secret, Hotkey = hotkey });
+                string credId = ReadOptionalString(entryObject, "Id");
+                list.Add(new CredentialEntry { Id = credId, Title = title, EncryptedSecret = secret, Hotkey = hotkey });
             }
             result = list;
             return true;
