@@ -496,10 +496,21 @@ namespace InspectionWidget
             RefreshPreview();
         }
 
+        private System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry> _selectedManifest =
+            new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>();
+
+        public System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry> SelectedManifest
+        {
+            get { return new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>(_selectedManifest); }
+        }
+
         private void RefreshPreview()
         {
             var preview = InspectionWidget.Storage.DailyZipExporter.PreviewExport(
                 _rootPath, _records, _verifier, _date, _outputPathBox.Text.Trim());
+            _selectedManifest = preview.Manifest != null
+                ? new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>(preview.Manifest)
+                : new System.Collections.Generic.List<InspectionWidget.Storage.DailyZipManifestEntry>();
             var sb = new System.Text.StringBuilder();
             if (!string.IsNullOrEmpty(preview.Error))
             {

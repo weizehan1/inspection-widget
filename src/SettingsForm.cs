@@ -30,7 +30,7 @@ namespace InspectionWidget
         private readonly ConfigStore _store;
         private readonly ICredentialProtector _protector;
         private readonly SettingsDraft _draft;
-        private readonly double _uiScaleFactor;
+        private double _uiScaleFactor;
         private AppConfig _savedConfig;
         private bool _dirty;
         private bool _loading;
@@ -42,7 +42,8 @@ namespace InspectionWidget
         private bool _layingOutLinkRows;
         private int _currentGroup;
         private int _applyGeneration;
-        private bool _isApplying;
+        private volatile bool _isApplying;
+        private volatile bool _disposedOrClosing;
         private readonly AnimationScheduler _animations = new AnimationScheduler();
 
         public bool IsApplying
@@ -253,11 +254,12 @@ namespace InspectionWidget
             MinimizeBox = false;
             MaximizeBox = true;
             ShowInTaskbar = false;
-            BackColor = UiTheme.PageBackColor;
+            BackColor = UiTheme.EffectivePageBack;
             Font = UiTheme.BodyFont;
             // 应用档位与系统 DPI 已合并进 _uiScaleFactor，由 UiTheme.ScaleLayout
             // 统一处理；关闭 WinForms 自动 DPI 缩放，避免再乘一次造成二次缩放。
             AutoScaleMode = AutoScaleMode.None;
+            DpiChanged += OnFormDpiChanged;
             ClientSize = new Size(840, 680);
             MinimumSize = new Size(620, 460);
             KeyPreview = true;
@@ -301,8 +303,30 @@ namespace InspectionWidget
             UpdatePageLayout(_groupPanels[_currentGroup]);
         }
 
+        private void OnFormDpiChanged(object sender, DpiChangedEventArgs e)
+        {
+            if (e.DeviceDpiOld <= 0 || e.DeviceDpiNew <= 0 || e.DeviceDpiOld == e.DeviceDpiNew)
+                return;
+            double ratio = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+            _uiScaleFactor *= ratio;
+            UiTheme.UseFontScale(_uiScaleFactor);
+            UiTheme.ScaleLayout(this, ratio);
+            if (_storagePage != null && !_storagePage.IsDisposed)
+                _storagePage.UpdateMetrics(WindowMetrics.FromScale(_uiScaleFactor));
+            UpdateAllPageLayouts();
+            LayoutCredentialRows();
+            LayoutLinkRows();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // P1-03：异步保存期间禁止关闭窗口，防止丢改动或竞态覆盖
+            if (_isApplying)
+            {
+                e.Cancel = true;
+                ShowFeedbackInternal("正在保存设置，请稍候…", UiTheme.SecondaryTextColor);
+                return;
+            }
             bool pendingDeviceEdit = _deviceEditor != null
                 && _deviceEditor.Grid.IsCurrentCellInEditMode;
             if (!_closingAfterSave && (_dirty || pendingDeviceEdit))
@@ -324,6 +348,7 @@ namespace InspectionWidget
                     }
                 }
             }
+            _disposedOrClosing = true;
             e.Cancel = false;
             base.OnFormClosing(e);
         }
@@ -433,9 +458,18 @@ namespace InspectionWidget
                 }
             };
             string[] navTexts = { "设备", "凭据", "快捷链接", "存储与显示", "配置备份" };
+            VectorIconKind[] navIcons =
+            {
+                VectorIconKind.Camera,
+                VectorIconKind.Key,
+                VectorIconKind.Link,
+                VectorIconKind.Folder,
+                VectorIconKind.Zip
+            };
             for (int i = 0; i < navTexts.Length; i++)
             {
                 int index = i;
+                VectorIconKind iconKind = navIcons[i];
                 var button = new Button
                 {
                     Text = navTexts[i],
@@ -444,16 +478,24 @@ namespace InspectionWidget
                     Height = 42,
                     Location = new Point(0, 12 + i * 42),
                     Font = UiTheme.BodyFont,
-                    ForeColor = UiTheme.PrimaryTextColor,
-                    BackColor = UiTheme.SurfaceColor,
+                    ForeColor = UiTheme.EffectivePrimaryText,
+                    BackColor = UiTheme.IsHighContrast() ? UiTheme.EffectiveCardBack : UiTheme.SurfaceColor,
                     TextAlign = ContentAlignment.MiddleLeft,
-                    Padding = new Padding(16, 0, 0, 0),
+                    Padding = new Padding(34, 0, 0, 0),
                     FlatStyle = FlatStyle.Flat,
                     Cursor = Cursors.Hand,
                     TabIndex = i
                 };
                 button.FlatAppearance.BorderSize = 0;
                 button.FlatAppearance.MouseOverBackColor = UiTheme.NavHoverBackColor;
+                button.Paint += delegate(object sender, PaintEventArgs pe)
+                {
+                    var btn = (Button)sender;
+                    int iconSize = Math.Max(14, (int)Math.Round(15 * _uiScaleFactor));
+                    var rect = new Rectangle((int)Math.Round(12 * _uiScaleFactor), (btn.Height - iconSize) / 2, iconSize, iconSize);
+                    Color ic = index == _currentGroup ? UiTheme.EffectiveAccent : UiTheme.EffectiveSecondaryText;
+                    VectorIcons.Draw(pe.Graphics, iconKind, rect, ic, 1.5f);
+                };
                 button.Click += delegate { OnNavClicked(index); };
                 _navButtons[i] = button;
                 navPanel.Controls.Add(button);
@@ -1585,14 +1627,16 @@ namespace InspectionWidget
                 if (_groupPanels[prev].Visible)
                     _groupPanels[prev].Visible = false;
                 _navButtons[prev].Font = UiTheme.BodyFont;
-                _navButtons[prev].ForeColor = UiTheme.PrimaryTextColor;
-                _navButtons[prev].BackColor = UiTheme.SurfaceColor;
+                _navButtons[prev].ForeColor = UiTheme.EffectivePrimaryText;
+                _navButtons[prev].BackColor = UiTheme.IsHighContrast() ? UiTheme.EffectiveCardBack : UiTheme.SurfaceColor;
+                _navButtons[prev].Invalidate();
             }
             if (!_groupPanels[index].Visible)
                 _groupPanels[index].Visible = true;
             _navButtons[index].Font = UiTheme.BodyBoldFont;
-            _navButtons[index].ForeColor = UiTheme.AccentColor;
-            _navButtons[index].BackColor = UiTheme.SelectedNavBackColor;
+            _navButtons[index].ForeColor = UiTheme.EffectiveAccent;
+            _navButtons[index].BackColor = UiTheme.IsHighContrast() ? UiTheme.EffectivePageBack : UiTheme.SelectedNavBackColor;
+            _navButtons[index].Invalidate();
 
             int targetTop = _navButtons[index].Top;
             int startTop = _navAccent.Top;
@@ -2456,6 +2500,28 @@ namespace InspectionWidget
             return inputs;
         }
 
+        /// <summary>P2-01 单一权威构建入口：从冻结快照统一展开参数，消除同步/异步重复调用。</summary>
+        private SettingsSaveCoordinator.Outcome BuildFromSnapshot(SettingsSaveSnapshot snapshot)
+        {
+            return SettingsSaveCoordinator.Build(
+                snapshot.DraftConfig,
+                snapshot.DeviceNames,
+                snapshot.CredentialInputs,
+                snapshot.QuickLinks,
+                snapshot.DeviceBindings,
+                snapshot.RootPath,
+                snapshot.UsbSyncRootPath,
+                snapshot.FolderPattern,
+                snapshot.AutoClearClipboard,
+                snapshot.UiScalePercent,
+                snapshot.CaptureMode,
+                snapshot.PlanModeEnabled,
+                snapshot.HideVisitedDevices,
+                snapshot.ReduceMotion,
+                snapshot.PrivacyMode,
+                _protector);
+        }
+
         private bool TryBuildCandidate(out AppConfig candidate, out SettingsSaveCoordinator.Outcome outcome)
         {
             candidate = null;
@@ -2471,68 +2537,12 @@ namespace InspectionWidget
             if (_storagePage != null)
                 _storagePage.FlushPreview();
 
-            int scale = (_uiScaleComboBox != null && _uiScaleComboBox.SelectedIndex >= 0)
-                ? UiScale.PercentForIndex(_uiScaleComboBox.SelectedIndex)
-                : _draft.UiScalePercent;
-            CaptureMode mode = _modePrintWindowRadio != null && _modePrintWindowRadio.Checked
-                ? CaptureMode.PrintWindowOnly
-                : ((_modeBitBltRadio != null && _modeBitBltRadio.Checked) ? CaptureMode.BitBltOnly : _draft.CaptureMode);
-            bool planMode = _planModeCheckBox != null ? _planModeCheckBox.Checked : _draft.PlanModeEnabled;
-            bool hideVisited = _hideVisitedTrueRadio != null ? _hideVisitedTrueRadio.Checked : _draft.HideVisitedDevices;
-            string pattern = (_folderPatternTextBox != null ? (_folderPatternTextBox.Text ?? string.Empty) : (_draft.FolderPattern ?? string.Empty)).Trim();
-            bool autoClear = _autoClearCheckBox != null ? _autoClearCheckBox.Checked : _draft.AutoClearClipboard;
-            outcome = SettingsSaveCoordinator.Build(
-                _draft.SnapshotForTransferPreview(),
-                _draft.DeviceNames(),
-                CollectCredentialInputs(),
-                _draft.QuickLinks,
-                _draft.DeviceBindings,
-                _draft.RootPath,
-                _draft.UsbSyncRootPath,
-                pattern,
-                autoClear,
-                scale,
-                mode,
-                planMode,
-                hideVisited,
-                _draft.ReduceMotion,
-                _draft.PrivacyMode,
-                _protector);
+            SyncDraftFromControlsForSnapshot();
+            SettingsSaveSnapshot snapshot = SettingsPresenter.FreezeSnapshot(_draft, CollectCredentialInputs());
+            outcome = BuildFromSnapshot(snapshot);
             if (!outcome.Saved)
             {
-                if (outcome.ErrorGroup == GroupStorage)
-                    EnsureStoragePageBuilt();
-                Control focus = null;
-                if (outcome.ErrorGroup == GroupDevices)
-                    focus = _deviceEditor.Grid;
-                else if (outcome.ErrorGroup == GroupLinks
-                    && outcome.LinkErrorIndex >= 0
-                    && outcome.LinkErrorIndex < _linkRows.Count)
-                {
-                    LinkRow linkRow = _linkRows[outcome.LinkErrorIndex];
-                    focus = outcome.LinkErrorOnTitle ? (Control)linkRow.TitleBox : linkRow.UrlBox;
-                }
-                else if (outcome.ErrorGroup == GroupStorage)
-                {
-                    if (outcome.ErrorOnUsbRoot && _usbRootPathTextBox != null)
-                        focus = _usbRootPathTextBox;
-                    else if (outcome.ErrorOnRootPath && _rootPathTextBox != null)
-                        focus = _rootPathTextBox;
-                    else
-                        focus = _folderPatternTextBox;
-                }
-                else if (outcome.CredentialErrorIndex >= 0
-                    && outcome.CredentialErrorIndex < _credentialRows.Count)
-                {
-                    CredentialRow row = _credentialRows[outcome.CredentialErrorIndex];
-                    if (outcome.CredentialErrorOnTitle)
-                        focus = row.NameBox;
-                    else if (outcome.CredentialErrorOnHotkey && row.HotkeyBox != null)
-                        focus = row.HotkeyBox;
-                    else
-                        focus = row.SecretBox;
-                }
-                ShowError(outcome.ErrorGroup, outcome.Error, focus);
+                ShowBuildOutcomeError(outcome);
                 return false;
             }
             candidate = outcome.Result;
@@ -2541,9 +2551,15 @@ namespace InspectionWidget
 
         /// <summary>
         /// 异步应用设置（P1-03）：UI 线程通过 SettingsPresenter.FreezeSnapshot 冻结纯数据快照，
-        /// 在后台线程执行校验、配置锁、备份与原子写盘；回 UI 线程核对代次、关闭态与修订后刷新。
+        /// 期间锁定输入编辑与关闭窗体；后台线程绝不读取窗体生命周期标志；
+        /// 回 UI 线程核对代次、关闭态与修订后解锁并刷新。
         /// </summary>
         public void BeginApplyAsync(bool closeAfterSave)
+        {
+            BeginApplyAsync(closeAfterSave, null);
+        }
+
+        private void BeginApplyAsync(bool closeAfterSave, Action onSucceeded)
         {
             if (_isApplying) return;
             ClearFeedback();
@@ -2570,30 +2586,12 @@ namespace InspectionWidget
             SettingsSaveSnapshot snapshot = SettingsPresenter.FreezeSnapshot(_draft, CollectCredentialInputs());
             int generation = ++_applyGeneration;
             _isApplying = true;
-            _applyButton.Enabled = false;
-            _saveButton.Enabled = false;
-            ShowFeedbackInternal("正在保存设置…", UiTheme.SecondaryTextColor);
+            SetEditingEnabled(false);
+            ShowFeedbackInternal("正在保存设置…", UiTheme.EffectiveSecondaryText);
 
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                SettingsSaveCoordinator.Outcome buildOutcome = SettingsSaveCoordinator.Build(
-                    snapshot.DraftConfig,
-                    snapshot.DeviceNames,
-                    snapshot.CredentialInputs,
-                    snapshot.QuickLinks,
-                    snapshot.DeviceBindings,
-                    snapshot.RootPath,
-                    snapshot.UsbSyncRootPath,
-                    snapshot.FolderPattern,
-                    snapshot.AutoClearClipboard,
-                    snapshot.UiScalePercent,
-                    snapshot.CaptureMode,
-                    snapshot.PlanModeEnabled,
-                    snapshot.HideVisitedDevices,
-                    snapshot.ReduceMotion,
-                    snapshot.PrivacyMode,
-                    _protector);
-
+                SettingsSaveCoordinator.Outcome buildOutcome = BuildFromSnapshot(snapshot);
                 SettingsApplyCoordinator.Outcome applied = null;
                 if (buildOutcome.Saved)
                 {
@@ -2604,13 +2602,14 @@ namespace InspectionWidget
                         snapshot.ImportPending);
                 }
 
-                if (IsDisposed || _closingAfterSave || !IsHandleCreated)
+                // P1-03：后台线程绝不读取 WinForms IsDisposed/IsHandleCreated 属性，仅检查 volatile 标记并在 UI 回调内做窗体状态判断
+                if (_disposedOrClosing)
                     return;
                 try
                 {
                     BeginInvoke(new Action(delegate
                     {
-                        CompleteAsyncApply(generation, closeAfterSave, snapshot, buildOutcome, applied);
+                        CompleteAsyncApply(generation, closeAfterSave, snapshot, buildOutcome, applied, onSucceeded);
                     }));
                 }
                 catch
@@ -2619,19 +2618,29 @@ namespace InspectionWidget
             });
         }
 
+        private void SetEditingEnabled(bool enabled)
+        {
+            if (_contentHost != null && !_contentHost.IsDisposed)
+                _contentHost.Enabled = enabled;
+            if (_applyButton != null && !_applyButton.IsDisposed)
+                _applyButton.Enabled = enabled && !_stale;
+            if (_saveButton != null && !_saveButton.IsDisposed)
+                _saveButton.Enabled = enabled && !_stale;
+        }
+
         private void CompleteAsyncApply(
             int generation,
             bool closeAfterSave,
             SettingsSaveSnapshot snapshot,
             SettingsSaveCoordinator.Outcome buildOutcome,
-            SettingsApplyCoordinator.Outcome applied)
+            SettingsApplyCoordinator.Outcome applied,
+            Action onSucceeded)
         {
             if (IsDisposed || _closingAfterSave || generation != _applyGeneration)
                 return;
 
             _isApplying = false;
-            _applyButton.Enabled = !_stale;
-            _saveButton.Enabled = !_stale;
+            SetEditingEnabled(true);
 
             if (!buildOutcome.Saved)
             {
@@ -2655,6 +2664,7 @@ namespace InspectionWidget
 
             FinishSuccessfulApply(snapshot.PendingRenames, snapshot.PendingImportDeviceReplace, applied, closeAfterSave);
             if (ApplyCompleted != null) ApplyCompleted(this, EventArgs.Empty);
+            if (onSucceeded != null) onSucceeded();
         }
 
         private void SyncDraftFromControlsForSnapshot()
@@ -2933,11 +2943,18 @@ namespace InspectionWidget
                     }
                     if (result == DialogResult.Yes)
                     {
-                        if (!ApplyInternal(false))
-                            return;
+                        // P1-03：导出前应用复用统一异步保存流程（完成后回调执行导出）
+                        BeginApplyAsync(false, delegate { RunExportSaveDialog(fullBackup); });
+                        return;
                     }
                 }
             }
+
+            RunExportSaveDialog(fullBackup);
+        }
+
+        private void RunExportSaveDialog(bool fullBackup)
+        {
 
             AppConfig source = AppConfigCloner.Clone(_savedConfig);
             string mode = fullBackup

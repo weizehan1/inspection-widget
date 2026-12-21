@@ -23,7 +23,7 @@ namespace InspectionWidget
         private readonly TextBox _deviceChangeBox;
         private readonly Label _errorLabel;
         private readonly ToolTip _errorToolTip = new ToolTip();
-        private readonly double _uiScaleFactor;
+        private double _uiScaleFactor;
         private Icon _ownedAppIcon;
 
         public ConfigImportPlan Plan { get; private set; }
@@ -47,6 +47,8 @@ namespace InspectionWidget
                 if (e.DeviceDpiOld > 0 && e.DeviceDpiNew > 0 && e.DeviceDpiOld != e.DeviceDpiNew)
                 {
                     double factor = e.DeviceDpiNew / (double)e.DeviceDpiOld;
+                    _uiScaleFactor *= factor;
+                    UiTheme.UseFontScale(_uiScaleFactor);
                     UiTheme.ScaleLayout(this, factor);
                 }
             };

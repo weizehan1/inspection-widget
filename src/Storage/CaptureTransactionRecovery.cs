@@ -47,6 +47,9 @@ namespace InspectionWidget.Storage
             }
 
             bool dirty = false;
+            if (doc.FrozenItems == null)
+                doc.FrozenItems = new List<CaptureFrozenItem>();
+
             for (int i = 0; i < doc.Entries.Count; i++)
             {
                 CaptureTxJournalEntry e = doc.Entries[i];
@@ -55,6 +58,9 @@ namespace InspectionWidget.Storage
 
                 if (e.Phase == CaptureTxPhase.NeedsReview)
                 {
+                    int beforeCount = doc.FrozenItems.Count;
+                    CaptureTransactionJournal.EnsureFrozenItem(doc, e, "存在冻结待核对的截图事务：" + e.RelativePath, e.UpdatedUtc == default(DateTime) ? _clock.Now.ToUniversalTime() : e.UpdatedUtc);
+                    if (doc.FrozenItems.Count != beforeCount) dirty = true;
                     frozen.Add(e);
                     warnings.Add("存在冻结待核对的截图事务：" + e.RelativePath);
                     continue;
@@ -88,6 +94,8 @@ namespace InspectionWidget.Storage
                 }
                 if (nextPhase == CaptureTxPhase.NeedsReview)
                 {
+                    CaptureTransactionJournal.EnsureFrozenItem(doc, e, note, _clock.Now.ToUniversalTime());
+                    dirty = true;
                     frozen.Add(e);
                 }
                 if (!string.IsNullOrEmpty(note))
@@ -99,6 +107,8 @@ namespace InspectionWidget.Storage
                 string saveErr;
                 if (!_journal.TrySave(doc, out saveErr))
                 {
+                    journalCorrupted = true;
+                    _journal.Freeze("恢复结果写回事务日志失败：" + saveErr);
                     warnings.Add("恢复结果写回事务日志失败：" + saveErr);
                 }
             }
@@ -139,6 +149,14 @@ namespace InspectionWidget.Storage
             {
                 string bakSha = null;
                 string bakErr = null;
+                string bakCheckWarn;
+                bool bakPathValid = string.IsNullOrEmpty(e.BackupPath)
+                    || IsManagedArtifactPath(e, targetFull, e.BackupPath, false, out bakCheckWarn);
+                if (!bakPathValid)
+                {
+                    note = "事务日志备份路径异常，已冻结待核对：" + e.RelativePath;
+                    return CaptureTxPhase.NeedsReview;
+                }
                 bool bakExists = !string.IsNullOrEmpty(e.BackupPath)
                     && TryReadSha256Strict(e.BackupPath, out bakSha, out bakErr);
                 if (!string.IsNullOrEmpty(bakErr))
@@ -152,9 +170,14 @@ namespace InspectionWidget.Storage
 
                 if (targetMatchesOld)
                 {
-                    // 原图完全完好，可安全清理临时文件与冗余备份并判定为已回滚
-                    TryDeleteQuietly(e.TempPath);
-                    TryDeleteQuietly(e.BackupPath);
+                    // 原图完全完好，仅清理经过严格受管目录与命名校验的临时/备份文件
+                    string cleanWarn;
+                    if (!TryDeleteManagedArtifact(e, targetFull, e.TempPath, true, out cleanWarn)
+                        || !TryDeleteManagedArtifact(e, targetFull, e.BackupPath, false, out cleanWarn))
+                    {
+                        note = cleanWarn ?? ("拒绝清理非受管路径，已冻结待核对：" + e.RelativePath);
+                        return CaptureTxPhase.NeedsReview;
+                    }
                     note = "已确认原图完好并清理中断的重截临时文件：" + e.RelativePath;
                     return CaptureTxPhase.RolledBack;
                 }
@@ -171,10 +194,15 @@ namespace InspectionWidget.Storage
                 return CaptureTxPhase.NeedsReview;
             }
 
-            // 新建截图事务：目标不存在且无碰撞时才能安全判定已回滚并清理临时文件
+            // 新建截图事务：目标不存在且无碰撞时才能安全判定已回滚并清理受管临时文件
             if (!targetExists)
             {
-                TryDeleteQuietly(e.TempPath);
+                string cleanWarn;
+                if (!TryDeleteManagedArtifact(e, targetFull, e.TempPath, true, out cleanWarn))
+                {
+                    note = cleanWarn ?? ("拒绝清理非受管临时路径，已冻结待核对：" + e.RelativePath);
+                    return CaptureTxPhase.NeedsReview;
+                }
                 note = "已清理未落位的新建截图临时文件：" + e.RelativePath;
                 return CaptureTxPhase.RolledBack;
             }
@@ -291,15 +319,79 @@ namespace InspectionWidget.Storage
             return null;
         }
 
-        private static void TryDeleteQuietly(string path)
+        /// <summary>严格校验日志中自报的临时/备份路径确属该事务受管目录与受管命名（绝不盲信日志任意路径）。</summary>
+        private bool IsManagedArtifactPath(
+            CaptureTxJournalEntry e,
+            string targetFull,
+            string candidatePath,
+            bool isTemp,
+            out string warning)
         {
+            warning = null;
+            if (string.IsNullOrWhiteSpace(candidatePath))
+                return true;
             try
             {
-                if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                    File.Delete(path);
+                string expectedDir = Path.GetFullPath(Path.GetDirectoryName(targetFull) ?? string.Empty)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string candFull = Path.GetFullPath(candidatePath);
+                string candDir = Path.GetFullPath(Path.GetDirectoryName(candFull) ?? string.Empty)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                if (!string.Equals(expectedDir, candDir, cmp))
+                {
+                    warning = "事务日志记录的" + (isTemp ? "临时" : "备份") + "文件路径越出受管目标目录，已拒绝操作并冻结。";
+                    return false;
+                }
+                string expectedName = (isTemp ? ".iw-tmp-" : ".iw-bak-") + e.TxId + ".png";
+                string actualName = Path.GetFileName(candFull);
+                if (!string.Equals(actualName, expectedName, cmp))
+                {
+                    warning = "事务日志记录的" + (isTemp ? "临时" : "备份") + "文件名不符合受管命名规范，已拒绝操作并冻结。";
+                    return false;
+                }
+                string reparseErr;
+                if (!_inspector.TryCheckPathNoReparse(expectedDir, candFull, out reparseErr))
+                {
+                    warning = "拒绝操作可疑路径（" + reparseErr + "），已冻结。";
+                    return false;
+                }
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
+                warning = "校验受管" + (isTemp ? "临时" : "备份") + "文件路径失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        private bool TryDeleteManagedArtifact(
+            CaptureTxJournalEntry e,
+            string targetFull,
+            string candidatePath,
+            bool isTemp,
+            out string warning)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath))
+            {
+                warning = null;
+                return true;
+            }
+            if (!IsManagedArtifactPath(e, targetFull, candidatePath, isTemp, out warning))
+                return false;
+            try
+            {
+                string candFull = Path.GetFullPath(candidatePath);
+                if (File.Exists(candFull))
+                    File.Delete(candFull);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                warning = "清理受管" + (isTemp ? "临时" : "备份") + "文件失败：" + ex.Message;
+                return false;
             }
         }
     }

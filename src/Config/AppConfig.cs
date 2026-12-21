@@ -166,31 +166,49 @@ namespace InspectionWidget.Config
         [DataMember(EmitDefaultValue = false)]
         public List<DeviceBindingEntry> DeviceBindings { get; set; }
 
-        /// <summary>为缺少稳定 ID 的快捷链接、凭据与设备绑定补齐 ID（保留已有 ID）。</summary>
+        /// <summary>为缺少或重复的快捷链接、凭据与设备绑定补齐不可复用唯一稳定 ID（保留已有合法唯一 ID）。</summary>
         public void EnsureStableIds()
         {
             if (QuickLinks != null)
             {
+                var seen = new HashSet<string>(System.StringComparer.Ordinal);
                 for (int i = 0; i < QuickLinks.Count; i++)
                 {
-                    if (QuickLinks[i] != null && string.IsNullOrWhiteSpace(QuickLinks[i].Id))
-                        QuickLinks[i].Id = "lnk-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                    if (QuickLinks[i] == null) continue;
+                    if (string.IsNullOrWhiteSpace(QuickLinks[i].Id) || !seen.Add(QuickLinks[i].Id))
+                    {
+                        string id = "lnk-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                        seen.Add(id);
+                        QuickLinks[i].Id = id;
+                    }
                 }
             }
             if (Credentials != null)
             {
+                var seen = new HashSet<string>(System.StringComparer.Ordinal);
                 for (int i = 0; i < Credentials.Count; i++)
                 {
-                    if (Credentials[i] != null && string.IsNullOrWhiteSpace(Credentials[i].Id))
-                        Credentials[i].Id = "crd-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                    if (Credentials[i] == null) continue;
+                    if (string.IsNullOrWhiteSpace(Credentials[i].Id) || !seen.Add(Credentials[i].Id))
+                    {
+                        string id = "crd-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                        seen.Add(id);
+                        Credentials[i].Id = id;
+                    }
                 }
             }
             if (DeviceBindings != null)
             {
+                var seen = new HashSet<string>(System.StringComparer.Ordinal);
                 for (int i = 0; i < DeviceBindings.Count; i++)
                 {
-                    if (DeviceBindings[i] != null && string.IsNullOrWhiteSpace(DeviceBindings[i].DeviceId))
-                        DeviceBindings[i].DeviceId = "dev-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                    if (DeviceBindings[i] == null) continue;
+                    if (string.IsNullOrWhiteSpace(DeviceBindings[i].DeviceId) || !seen.Add(DeviceBindings[i].DeviceId))
+                    {
+                        string id = "dev-" + System.Guid.NewGuid().ToString("N").Substring(0, 12);
+                        seen.Add(id);
+                        DeviceBindings[i].DeviceId = id;
+                    }
                 }
             }
         }

@@ -7,19 +7,41 @@ namespace InspectionWidget.Planning
     /// <summary>不可变截图操作请求契约（P0-01 / P0-04）。</summary>
     public sealed class CaptureOperationRequest
     {
-        public string DeviceId { get; set; }
-        public string DeviceName { get; set; }
-        public DateTime Date { get; set; }
-        public string RoundId { get; set; }
-        public string TargetCaptureId { get; set; }
-        public int ExpectedRevision { get; set; }
-        public CaptureTxOperationType OperationType { get; set; }
+        public string DeviceId { get; private set; }
+        public string DeviceName { get; private set; }
+        public DateTime Date { get; private set; }
+        public string RoundId { get; private set; }
+        public string TargetCaptureId { get; private set; }
+        public int ExpectedRevision { get; private set; }
+        public CaptureTxOperationType OperationType { get; private set; }
+
+        public CaptureOperationRequest(
+            string deviceId,
+            string deviceName,
+            DateTime date,
+            string roundId,
+            string targetCaptureId,
+            int expectedRevision,
+            CaptureTxOperationType operationType)
+        {
+            DeviceId = deviceId ?? string.Empty;
+            DeviceName = deviceName ?? string.Empty;
+            Date = date;
+            RoundId = roundId ?? string.Empty;
+            TargetCaptureId = targetCaptureId;
+            ExpectedRevision = expectedRevision;
+            OperationType = operationType;
+        }
     }
 
+    public delegate bool ExternalStateLoadDelegate(out InspectionProgressSnapshot snapshot, out string error);
+
     /// <summary>
-    /// 无界面截图纠错与事务协调器（P0-01 / P0-04 / P0-05）：
-    /// - 锁内重读最新活动索引（若注入 ExternalStateLoader）防止跨进程过期请求重放与双活动记录；
-    /// - 严格校验 TargetCaptureId、状态与 ExpectedRevision；
+    /// 无界面截图纠错与事务协调器（P0-01 / P0-02 / P0-04 / P0-05）：
+    /// - 锁内重读最新活动索引（严格区分“首次不存在”与“文件损坏/读取失败”，损坏一律拒写）；
+    /// - 严格校验 TargetCaptureId、RoundId、状态与 ExpectedRevision；
+    /// - 新建前自动归档同设备同轮旧活动记录，确保至多一条 Active；
+    /// - 落位前预检 progress.json ≤ 1 MiB，写入进度前即填全 FileIdentity；
     /// - 原位重截保持原文件名不增编号；撤回与恢复走统一事务日志与备份摘要校验；
     /// - 仅在文件、归属凭证与进度全部提交后返回成功。
     /// </summary>
@@ -33,6 +55,12 @@ namespace InspectionWidget.Planning
 
         /// <summary>可选：锁内从共享 progress.json 刷新最新记录列表，实现跨进程一致性。</summary>
         public Func<InspectionProgressSnapshot> ExternalStateLoader { get; set; }
+
+        /// <summary>推荐：锁内严格加载（区分首次不存在与读取/损坏失败）。</summary>
+        public ExternalStateLoadDelegate StrictExternalStateLoader { get; set; }
+
+        /// <summary>可选：图片落位前预检进度 JSON 序列化大小是否 ≤ 1 MiB。</summary>
+        public Func<CaptureRecord, string> PreflightProgressSizeCheck { get; set; }
 
         public CaptureCoordinator(CaptureTransactionStore txStore, IClock clock)
         {
@@ -148,9 +176,24 @@ namespace InspectionWidget.Planning
             bool isStaged,
             Func<CaptureRecord, bool> persistProgress)
         {
+            return CommitNewCapture(deviceId, deviceName, date, null, rootPath, relativePath, pngBytes, isStaged, persistProgress);
+        }
+
+        public CaptureCommitResult CommitNewCapture(
+            string deviceId,
+            string deviceName,
+            DateTime date,
+            string roundId,
+            string rootPath,
+            string relativePath,
+            byte[] pngBytes,
+            bool isStaged,
+            Func<CaptureRecord, bool> persistProgress)
+        {
             string captureId = "cap-" + Guid.NewGuid().ToString("N").Substring(0, 12);
             CaptureRecord record = null;
             int nextRev = _revision + 1;
+            var archivedIds = new List<KeyValuePair<CaptureRecord, CaptureRecordStatus>>();
 
             CaptureCommitResult res = _txStore.CommitImageBytes(
                 captureId,
@@ -164,20 +207,25 @@ namespace InspectionWidget.Planning
                 false,
                 delegate
                 {
-                    ReloadExternalStateIfConfigured();
+                    string reloadErr;
+                    if (!TryReloadExternalState(out reloadErr))
+                        return reloadErr;
                     nextRev = _revision + 1;
                     return null;
                 },
-                delegate(string rel, string sha, long len)
+                delegate(string rel, long len, string sha)
                 {
-                    record = new CaptureRecord
+                    if (PreflightProgressSizeCheck == null) return null;
+                    var probe = new CaptureRecord
                     {
                         CaptureId = captureId,
                         DeviceId = deviceId ?? string.Empty,
                         DeviceName = deviceName ?? string.Empty,
-                        OperationId = "op-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                        RoundId = roundId ?? string.Empty,
+                        OperationId = "op-preflight",
                         RelativePath = rel,
                         IsStaged = isStaged,
+                        FileIdentity = "00000000:0000000000000000",
                         Sha256Hex = sha,
                         LengthBytes = len,
                         CapturedUtc = _clock.Now.ToUniversalTime(),
@@ -185,7 +233,44 @@ namespace InspectionWidget.Planning
                         Status = isStaged ? CaptureRecordStatus.Staged : CaptureRecordStatus.Active,
                         Ownership = CaptureOwnershipKind.Owned
                     };
-                    // 临时写入 _records 供 persistProgress 导出一致快照；失败即刻回滚
+                    return PreflightProgressSizeCheck(probe);
+                },
+                delegate(string rel, string sha, long len, string fileIdentity)
+                {
+                    record = new CaptureRecord
+                    {
+                        CaptureId = captureId,
+                        DeviceId = deviceId ?? string.Empty,
+                        DeviceName = deviceName ?? string.Empty,
+                        RoundId = roundId ?? string.Empty,
+                        OperationId = "op-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                        RelativePath = rel,
+                        IsStaged = isStaged,
+                        FileIdentity = fileIdentity,
+                        Sha256Hex = sha,
+                        LengthBytes = len,
+                        CapturedUtc = _clock.Now.ToUniversalTime(),
+                        Revision = nextRev,
+                        Status = isStaged ? CaptureRecordStatus.Staged : CaptureRecordStatus.Active,
+                        Ownership = CaptureOwnershipKind.Owned
+                    };
+                    // P0-01：取消勾选后重新新建须明确归档旧活动项，确保同设备同轮至多一条 Active
+                    archivedIds.Clear();
+                    if (!string.IsNullOrEmpty(deviceId))
+                    {
+                        for (int i = 0; i < _records.Count; i++)
+                        {
+                            CaptureRecord old = _records[i];
+                            if (string.Equals(old.DeviceId, deviceId, StringComparison.Ordinal)
+                                && (old.Status == CaptureRecordStatus.Active || old.Status == CaptureRecordStatus.Staged)
+                                && (string.IsNullOrEmpty(roundId) || string.IsNullOrEmpty(old.RoundId)
+                                    || string.Equals(old.RoundId, roundId, StringComparison.Ordinal)))
+                            {
+                                archivedIds.Add(new KeyValuePair<CaptureRecord, CaptureRecordStatus>(old, old.Status));
+                                old.Status = CaptureRecordStatus.Replaced;
+                            }
+                        }
+                    }
                     _records.Add(record);
                     int prevRev = _revision;
                     _revision = nextRev;
@@ -193,6 +278,8 @@ namespace InspectionWidget.Planning
                     if (!ok)
                     {
                         _records.Remove(record);
+                        for (int i = 0; i < archivedIds.Count; i++)
+                            archivedIds[i].Key.Status = archivedIds[i].Value;
                         _revision = prevRev;
                         return false;
                     }
@@ -254,7 +341,9 @@ namespace InspectionWidget.Planning
                 delegate
                 {
                     // 锁内重新读取最新索引，严格校验 TargetCaptureId、状态与修订
-                    ReloadExternalStateIfConfigured();
+                    string reloadErr;
+                    if (!TryReloadExternalState(out reloadErr))
+                        return reloadErr;
                     CaptureRecord live = FindByCaptureId(target.CaptureId);
                     if (live == null)
                         return "目标记录已不存在或已被其他操作移除。";
@@ -264,6 +353,11 @@ namespace InspectionWidget.Planning
                         return "请求已过期（目标状态已变为 " + live.Status + "），请刷新后重试。";
                     if (expectedRev > 0 && live.Revision != expectedRev)
                         return "请求已过期（修订已从 " + expectedRev + " 变为 " + live.Revision + "），已拒绝覆盖。";
+                    if (!string.IsNullOrEmpty(target.DeviceId) && !string.Equals(live.DeviceId, target.DeviceId, StringComparison.Ordinal))
+                        return "请求设备与目标记录不匹配，已拒绝串台覆盖。";
+                    if (!string.IsNullOrEmpty(target.RoundId) && !string.IsNullOrEmpty(live.RoundId)
+                        && !string.Equals(live.RoundId, target.RoundId, StringComparison.Ordinal))
+                        return "请求轮次与目标记录不匹配，已拒绝跨轮覆盖。";
                     // 检查同设备不存在另一个更新的活动记录冲突
                     CaptureRecord latestActive = FindLatestActiveByDeviceId(live.DeviceId);
                     if (latestActive != null && !string.IsNullOrEmpty(live.DeviceId)
@@ -283,10 +377,21 @@ namespace InspectionWidget.Planning
                     updated.Ownership = CaptureOwnershipKind.Owned;
                     return null;
                 },
-                delegate(string rel, string sha, long len)
+                delegate(string rel, long len, string sha)
+                {
+                    if (PreflightProgressSizeCheck == null || updated == null) return null;
+                    var probe = updated.Clone();
+                    probe.RelativePath = rel;
+                    probe.LengthBytes = len;
+                    probe.Sha256Hex = sha;
+                    probe.FileIdentity = "00000000:0000000000000000";
+                    return PreflightProgressSizeCheck(probe);
+                },
+                delegate(string rel, string sha, long len, string fileIdentity)
                 {
                     updated.Sha256Hex = sha;
                     updated.LengthBytes = len;
+                    updated.FileIdentity = fileIdentity;
                     CaptureRecord oldPending = FindByCaptureId(target.CaptureId);
                     CaptureRecordStatus oldStatus = oldPending != null ? oldPending.Status : CaptureRecordStatus.Active;
                     int prevRev = _revision;
@@ -357,7 +462,9 @@ namespace InspectionWidget.Planning
                 date,
                 delegate
                 {
-                    ReloadExternalStateIfConfigured();
+                    string reloadErr;
+                    if (!TryReloadExternalState(out reloadErr))
+                        return reloadErr;
                     CaptureRecord live = FindByCaptureId(target.CaptureId);
                     if (live == null)
                         return "待撤回记录已不存在。";
@@ -439,7 +546,9 @@ namespace InspectionWidget.Planning
                 date,
                 delegate
                 {
-                    ReloadExternalStateIfConfigured();
+                    string reloadErr;
+                    if (!TryReloadExternalState(out reloadErr))
+                        return reloadErr;
                     CaptureRecord live = FindByCaptureId(target.CaptureId);
                     if (live == null)
                         return "待恢复记录已不存在。";
@@ -590,13 +699,31 @@ namespace InspectionWidget.Planning
             }
         }
 
-        private void ReloadExternalStateIfConfigured()
+        private bool TryReloadExternalState(out string error)
         {
+            error = null;
+            ExternalStateLoadDelegate strict = StrictExternalStateLoader;
+            if (strict != null)
+            {
+                InspectionProgressSnapshot snap;
+                string loadErr;
+                if (!strict(out snap, out loadErr))
+                {
+                    error = "读取最新巡检进度失败（已拒写保护原文件）：" + (loadErr ?? "未知错误");
+                    return false;
+                }
+                if (snap != null)
+                    LoadRecords(snap.CaptureRecords, snap.Revision);
+                return true;
+            }
             Func<InspectionProgressSnapshot> loader = ExternalStateLoader;
-            if (loader == null) return;
-            InspectionProgressSnapshot snap = loader();
-            if (snap != null)
-                LoadRecords(snap.CaptureRecords, snap.Revision);
+            if (loader != null)
+            {
+                InspectionProgressSnapshot snap = loader();
+                if (snap != null)
+                    LoadRecords(snap.CaptureRecords, snap.Revision);
+            }
+            return true;
         }
     }
 }

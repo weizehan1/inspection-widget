@@ -188,6 +188,39 @@ namespace InspectionWidget.Tests
             }
         }
 
+        private static object CreateCaptureRequest(
+            string deviceId,
+            string device,
+            string rootPath,
+            DateTime date,
+            string roundId,
+            int requestId,
+            string folderPattern,
+            InspectionPlanToken planToken,
+            CaptureTxOperationType opType,
+            string targetCaptureId,
+            int expectedRevision,
+            CaptureRecord targetRecordSnapshot)
+        {
+            Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
+            ConstructorInfo ctor = reqType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)[0];
+            return ctor.Invoke(new object[]
+            {
+                deviceId,
+                device,
+                rootPath,
+                date,
+                roundId,
+                requestId,
+                folderPattern,
+                planToken,
+                opType,
+                targetCaptureId,
+                expectedRevision,
+                targetRecordSnapshot
+            });
+        }
+
         private static object Field(object target, string name)
         {
             Type type = target.GetType();
@@ -402,14 +435,19 @@ namespace InspectionWidget.Tests
                     SetField(env.Form, "_saveInFlight", true);
                     int gen = (int)Field(env.Form, "_pendingGeneration");
 
-                    Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
-                    object req = Activator.CreateInstance(reqType);
-                    SetField(req, "Device", "核心A");
-                    SetField(req, "RootPath", cfg.RootPath);
-                    SetField(req, "Date", env.Clock.Now);
-                    SetField(req, "RequestId", sm.CurrentRequestId);
-                    SetField(req, "FolderPattern", cfg.FolderNamePattern);
-                    SetField(req, "PlanToken", waitingToken);
+                    object req = CreateCaptureRequest(
+                        "dev-core-a",
+                        "核心A",
+                        cfg.RootPath,
+                        env.Clock.Now,
+                        "r-test",
+                        sm.CurrentRequestId,
+                        cfg.FolderNamePattern,
+                        waitingToken,
+                        CaptureTxOperationType.NewCapture,
+                        null,
+                        0,
+                        null);
 
                     var failedBmp = new Bitmap(8, 8);
                     Invoke(env.Form, "OnSaveCompleted",
@@ -627,14 +665,19 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnDeviceRowActivated", "核心A");
                     var token = (InspectionPlanToken)Field(env.Form, "_waitingPlanToken");
                     Assert.True(sm.BeginCapture());
-                    Type reqType = typeof(MainForm).GetNestedType("CaptureRequest", BindingFlags.NonPublic);
-                    object req = Activator.CreateInstance(reqType);
-                    SetField(req, "Device", "核心A");
-                    SetField(req, "RootPath", cfg.RootPath);
-                    SetField(req, "Date", env.Clock.Now);
-                    SetField(req, "RequestId", sm.CurrentRequestId);
-                    SetField(req, "FolderPattern", cfg.FolderNamePattern);
-                    SetField(req, "PlanToken", token);
+                    object req = CreateCaptureRequest(
+                        "dev-core-a",
+                        "核心A",
+                        cfg.RootPath,
+                        env.Clock.Now,
+                        "r-test",
+                        sm.CurrentRequestId,
+                        cfg.FolderNamePattern,
+                        token,
+                        CaptureTxOperationType.NewCapture,
+                        null,
+                        0,
+                        null);
                     string saveDir = Path.Combine(env.TempDir, "Shots", "巡检-2026-11-14");
                     Directory.CreateDirectory(saveDir);
                     string saveFile = Path.Combine(saveDir, "核心A.png");
@@ -853,11 +896,14 @@ namespace InspectionWidget.Tests
                     Application.DoEvents();
                     var strip = (ReviewStrip)Field(env.Form, "_reviewStrip");
                     Assert.NotNull(strip);
-                    strip.ShowCapture("核心A", "dummy.png", false, new Bitmap(32, 32));
+                    strip.ShowCapture("核心A", "dummy.png", "cap-r3", 1, false, new Bitmap(32, 32));
+                    Assert.True(strip.Visible);
+                    // 确定性 8 秒倒计时验证（4s 仍可见，满 8s 自动收起）
+                    strip.AdvanceCountdown(4000);
                     Assert.True(strip.Visible);
                     env.Form.PrivacyMode = true;
                     Assert.True(strip.PrivacyMode);
-                    strip.Dismiss();
+                    strip.AdvanceCountdown(4000);
                     Assert.False(strip.Visible);
                 }
             });
@@ -869,17 +915,45 @@ namespace InspectionWidget.Tests
                     env.Form.Show();
                     Application.DoEvents();
                     FieldInfo lastDev = typeof(MainForm).GetField("_lastSavedDevice", BindingFlags.Instance | BindingFlags.NonPublic);
-                    lastDev.SetValue(env.Form, "核心A");
                     FieldInfo lastDate = typeof(MainForm).GetField("_lastSavedDate", BindingFlags.Instance | BindingFlags.NonPublic);
+                    FieldInfo lastCapId = typeof(MainForm).GetField("_lastSavedCaptureId", BindingFlags.Instance | BindingFlags.NonPublic);
+                    FieldInfo lastRev = typeof(MainForm).GetField("_lastSavedRevision", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var coord = (CaptureCoordinator)Field(env.Form, "_coordinator");
+                    var seeded = new CaptureRecord
+                    {
+                        CaptureId = "cap-ctrlz-1",
+                        DeviceId = "dev-core-a",
+                        DeviceName = "核心A",
+                        RelativePath = "2026-11-14/核心A.png",
+                        Revision = 2,
+                        Status = CaptureRecordStatus.Active,
+                        Ownership = CaptureOwnershipKind.Owned
+                    };
+                    coord.LoadRecords(new[] { seeded }, 2);
+
+                    lastDev.SetValue(env.Form, "核心A");
                     lastDate.SetValue(env.Form, env.Clock.Now.Date);
+                    // 缺少 CaptureId 时必须拒绝无 ID 回退路径键
+                    lastCapId.SetValue(env.Form, null);
                     var msg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Z };
                     MethodInfo cmd = typeof(MainForm).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Assert.False((bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z }), "无 CaptureId 时 Ctrl+Z 必须拒绝");
+
+                    lastCapId.SetValue(env.Form, "cap-ctrlz-1");
+                    lastRev.SetValue(env.Form, 2);
                     bool handled = (bool)cmd.Invoke(env.Form, new object[] { msg, Keys.Control | Keys.Z });
                     Assert.True(handled);
                     var sm = (PanelStateMachine)Field(env.Form, "_stateMachine");
                     Assert.Equal(PanelState.Waiting, sm.State);
                     Assert.Equal("核心A", sm.CurrentDevice);
-                    Invoke(env.Form, "CancelWaitingIfActive");
+
+                    // Esc 必须优先取消 Waiting，不被可见的旧回看条吞掉
+                    var strip = (ReviewStrip)Field(env.Form, "_reviewStrip");
+                    strip.ShowCapture("核心A", "dummy.png", "cap-ctrlz-1", 2, false, null);
+                    var escMsg = new Message { Msg = 0x0100, WParam = (IntPtr)Keys.Escape };
+                    Assert.True((bool)cmd.Invoke(env.Form, new object[] { escMsg, Keys.Escape }));
+                    Assert.Equal(PanelState.Idle, sm.State);
+                    strip.Dismiss();
 
                     // 跨日必须失效
                     lastDate.SetValue(env.Form, env.Clock.Now.Date.AddDays(-1));

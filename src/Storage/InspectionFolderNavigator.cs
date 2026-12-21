@@ -29,9 +29,24 @@ namespace InspectionWidget.Storage
         public List<string> ResolveFolders(string rootPath, string folderPattern,
             DateTime date, IEnumerable<string> savedPaths)
         {
+            return ResolveFolders(rootPath, folderPattern, date, savedPaths, null);
+        }
+
+        public List<string> ResolveFolders(string rootPath, string folderPattern,
+            DateTime date, IEnumerable<string> savedPaths, IEnumerable<string> excludedExternalPaths)
+        {
             string configured = ConfiguredDirectory(rootPath, folderPattern, date);
             var result = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (excludedExternalPaths != null)
+            {
+                foreach (string ext in excludedExternalPaths)
+                {
+                    if (!string.IsNullOrWhiteSpace(ext))
+                        excluded.Add(ext.Replace('\\', '/'));
+                }
+            }
             bool hasSavedPaths = false;
 
             if (savedPaths != null)
@@ -39,6 +54,8 @@ namespace InspectionWidget.Storage
                 foreach (string savedPath in savedPaths)
                 {
                     if (string.IsNullOrWhiteSpace(savedPath))
+                        continue;
+                    if (excluded.Contains(savedPath.Replace('\\', '/')))
                         continue;
                     hasSavedPaths = true;
                     string folder = ParentDirectory(savedPath);

@@ -37,6 +37,8 @@ namespace InspectionWidget.Presentation.Controls
         private int _generation;
         private WindowMetrics _metrics;
         private Bitmap _ownedThumb;
+        private AnimationScheduler _hostAnimations;
+        private int _restingTop;
 
         public event Action<string> ViewRequested;
         public event Action<string> RecaptureRequested;
@@ -48,6 +50,28 @@ namespace InspectionWidget.Presentation.Controls
         public int Generation { get { return _generation; } }
         public int RemainingMs { get { return _remainingMs; } }
         public string CurrentDevice { get { return _currentDevice; } }
+
+        public void AttachAnimationScheduler(AnimationScheduler scheduler)
+        {
+            _hostAnimations = scheduler;
+        }
+
+        public void SetRestingTop(int top)
+        {
+            _restingTop = top;
+        }
+
+        /// <summary>供测试以确定性步进验证 8 秒倒计时到期自动收起（无需真实 Sleep 8 秒）。</summary>
+        public void AdvanceCountdown(int elapsedMs)
+        {
+            if (!Visible || IsCountdownPaused || elapsedMs <= 0)
+                return;
+            _remainingMs -= elapsedMs;
+            if (_remainingMs <= 0)
+                Dismiss();
+            else
+                Invalidate(new Rectangle(0, Math.Max(0, Height - 3), Width, 3));
+        }
 
         public bool IsCountdownPaused
         {
@@ -77,7 +101,7 @@ namespace InspectionWidget.Presentation.Controls
             _metrics = metrics ?? WindowMetrics.FromDpi(96, 100);
             DoubleBuffered = true;
             Visible = false;
-            BackColor = UiTheme.SuccessSoftColor;
+            BackColor = UiTheme.IsHighContrast() ? UiTheme.EffectiveCardBack : UiTheme.SuccessSoftColor;
             AccessibleName = "最近截图即时回看条";
 
             UiTheme.UiFontSet fonts = UiTheme.GetFonts(_metrics.Scale);
@@ -85,7 +109,7 @@ namespace InspectionWidget.Presentation.Controls
             _thumbBox = new PictureBox
             {
                 SizeMode = PictureBoxSizeMode.Zoom,
-                BackColor = UiTheme.CardBackColor,
+                BackColor = UiTheme.EffectiveCardBack,
                 BorderStyle = BorderStyle.FixedSingle,
                 AccessibleName = "最近截图缩略图"
             };
@@ -94,7 +118,7 @@ namespace InspectionWidget.Presentation.Controls
                 AutoSize = false,
                 AutoEllipsis = true,
                 Font = fonts.SmallBold,
-                ForeColor = UiTheme.PrimaryTextColor,
+                ForeColor = UiTheme.EffectivePrimaryText,
                 BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -103,7 +127,7 @@ namespace InspectionWidget.Presentation.Controls
                 AutoSize = false,
                 AutoEllipsis = true,
                 Font = fonts.Small,
-                ForeColor = UiTheme.SecondaryTextColor,
+                ForeColor = UiTheme.EffectiveSecondaryText,
                 BackColor = Color.Transparent,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -199,6 +223,8 @@ namespace InspectionWidget.Presentation.Controls
 
         public int ShowCapture(string deviceName, string filePath, string captureId, int revision, bool isStaged, Bitmap thumbnail)
         {
+            if (_hostAnimations != null)
+                _hostAnimations.Cancel("review-strip-out");
             _generation++;
             _currentDevice = deviceName ?? string.Empty;
             _currentPath = filePath ?? string.Empty;
@@ -277,9 +303,42 @@ namespace InspectionWidget.Presentation.Controls
 
         public void Dismiss()
         {
+            Dismiss(false);
+        }
+
+        public void Dismiss(bool animated)
+        {
             _generation++;
+            int dismissGen = _generation;
             _pausedByHost = false;
             _countdownTimer.Stop();
+            if (animated && Visible && _hostAnimations != null && !_hostAnimations.ReduceMotion)
+            {
+                _hostAnimations.Cancel("review-strip-in");
+                int startTop = Top;
+                int endTop = (_restingTop > 0 ? _restingTop : startTop) + _metrics.Px(10);
+                _hostAnimations.Animate(
+                    "review-strip-out",
+                    startTop,
+                    endTop,
+                    AnimationScheduler.StripOutMs,
+                    delegate(double y)
+                    {
+                        if (!IsDisposed && _generation == dismissGen)
+                            Top = (int)Math.Round(y);
+                    },
+                    delegate
+                    {
+                        if (!IsDisposed && _generation == dismissGen)
+                            FinalizeDismiss();
+                    });
+                return;
+            }
+            FinalizeDismiss();
+        }
+
+        private void FinalizeDismiss()
+        {
             Visible = false;
             _currentDevice = string.Empty;
             _currentPath = string.Empty;

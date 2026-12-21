@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using InspectionWidget.Config;
 using InspectionWidget.Planning;
 
@@ -126,6 +128,40 @@ namespace InspectionWidget.Storage
             Func<string> validateStateUnderLock,
             Func<string, string, long, bool> commitProgressCallback)
         {
+            return CommitImageBytes(
+                captureId,
+                expectedTargetCaptureId,
+                expectedRevision,
+                deviceId,
+                date,
+                rootPath,
+                relativePath,
+                pngBytes,
+                replaceExistingOwned,
+                validateStateUnderLock,
+                null,
+                commitProgressCallback == null
+                    ? (Func<string, string, long, string, bool>)null
+                    : delegate(string rel, string sha, long len, string idToken)
+                    {
+                        return commitProgressCallback(rel, sha, len);
+                    });
+        }
+
+        public CaptureCommitResult CommitImageBytes(
+            string captureId,
+            string expectedTargetCaptureId,
+            int expectedRevision,
+            string deviceId,
+            DateTime date,
+            string rootPath,
+            string relativePath,
+            byte[] pngBytes,
+            bool replaceExistingOwned,
+            Func<string> validateStateUnderLock,
+            Func<string, long, string, string> preflightProgressCheck,
+            Func<string, string, long, string, bool> commitProgressWithIdentityCallback)
+        {
             string fullPath;
             string pathErr;
             if (!OwnedFileVerifier.TryResolveSafePath(rootPath, relativePath, _inspector, out fullPath, out pathErr))
@@ -138,27 +174,14 @@ namespace InspectionWidget.Storage
                 return new CaptureCommitResult { Success = false, Error = "候选图片数据无效或解码失败，原图已保留。" };
 
             CaptureDirectoryLock dirLock;
-            string lockErr;
-            if (!CaptureDirectoryLock.TryAcquire(rootPath, LockTimeout, out dirLock, out lockErr))
-                return new CaptureCommitResult { Success = false, Error = lockErr };
+            CaptureTxJournalDoc checkDoc;
+            string enterErr;
+            bool enterFrozen;
+            if (!TryEnterLockedTransaction(rootPath, out dirLock, out checkDoc, out enterErr, out enterFrozen))
+                return new CaptureCommitResult { Success = false, FrozenForReview = enterFrozen, Error = enterErr };
 
             using (dirLock)
             {
-                if (dirLock.WasAbandoned)
-                {
-                    List<string> recWarnings;
-                    bool corrupted;
-                    _recovery.RecoverLocked(out recWarnings, out corrupted);
-                    if (corrupted)
-                        return new CaptureCommitResult { Success = false, FrozenForReview = true, Error = _journal.FrozenReason };
-                }
-
-                // 确认日志未处于损坏冻结态
-                CaptureTxJournalDoc checkDoc;
-                string journalErr;
-                if (!_journal.TryLoad(out checkDoc, out journalErr))
-                    return new CaptureCommitResult { Success = false, FrozenForReview = true, Error = journalErr };
-
                 // 锁内校验调用方请求（防过期请求重放 / 双活动记录）
                 if (validateStateUnderLock != null)
                 {
@@ -167,8 +190,9 @@ namespace InspectionWidget.Storage
                         return new CaptureCommitResult { Success = false, Error = stateErr };
                 }
 
-                // 若同目标存在未处理的 NeedsReview 冻结事务，阻止覆盖写入
-                if (HasFrozenTransactionForPath(checkDoc, rootPath, relativePath))
+                // 若同目标存在未处理的 NeedsReview 冻结事务或持久化冻结记录，阻止覆盖写入
+                if (CaptureTransactionJournal.IsFrozenFor(checkDoc, rootPath, relativePath, expectedTargetCaptureId)
+                    || CaptureTransactionJournal.IsFrozenFor(checkDoc, rootPath, relativePath, captureId))
                 {
                     return new CaptureCommitResult
                     {
@@ -176,7 +200,7 @@ namespace InspectionWidget.Storage
                         FrozenForReview = true,
                         FullPath = fullPath,
                         RelativePath = relativePath.Replace('\\', '/'),
-                        Error = "该文件存在未解决的冻结事务，请先核对后再覆盖。"
+                        Error = "该文件存在未解决的冻结事务，请先人工核对并显式解冻后再操作。"
                     };
                 }
 
@@ -194,7 +218,7 @@ namespace InspectionWidget.Storage
                     string reason;
                     CaptureOwnershipKind kind = _verifier.VerifyAndReadOwnedFile(
                         expectedTargetCaptureId, rootPath, deviceId, date, relativePath,
-                        true, false, out oldBytes, out oldId, out reason);
+                        true, true, out oldBytes, out oldId, out reason);
                     if (kind != CaptureOwnershipKind.Owned)
                     {
                         return new CaptureCommitResult
@@ -225,6 +249,14 @@ namespace InspectionWidget.Storage
                     : null;
                 string sha = OwnedFileVerifier.ComputeSha256Hex(pngBytes);
                 string relNorm = relativePath.Replace('\\', '/');
+
+                // 落位前预检进度 JSON 序列化大小（≤ 1 MiB），绝不等图落位后才报超限
+                if (preflightProgressCheck != null)
+                {
+                    string preflightErr = preflightProgressCheck(relNorm, pngBytes.LongLength, sha);
+                    if (!string.IsNullOrEmpty(preflightErr))
+                        return new CaptureCommitResult { Success = false, Error = preflightErr };
+                }
 
                 var entry = new CaptureTxJournalEntry
                 {
@@ -279,7 +311,10 @@ namespace InspectionWidget.Storage
                     {
                         TryDeleteQuietly(tmpPath);
                         entry.Phase = CaptureTxPhase.RolledBack;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        string rbErr;
+                        if (!_journal.TryUpsert(entry, out rbErr))
+                            return new CaptureCommitResult { Success = false, FrozenForReview = true, Error = rbErr };
                         return new CaptureCommitResult { Success = false, Error = recheckErr };
                     }
                     if (entry.IsReplace && _verifier != null)
@@ -290,7 +325,10 @@ namespace InspectionWidget.Storage
                         {
                             TryDeleteQuietly(tmpPath);
                             entry.Phase = CaptureTxPhase.RolledBack;
-                            TryUpsertQuietly(entry);
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            string rbErr;
+                            if (!_journal.TryUpsert(entry, out rbErr))
+                                return new CaptureCommitResult { Success = false, FrozenForReview = true, Error = rbErr };
                             return new CaptureCommitResult { Success = false, Error = "落位前二次复核失败：" + preReason };
                         }
                     }
@@ -303,11 +341,38 @@ namespace InspectionWidget.Storage
 
                     InjectFault("after-replace");
 
-                    // 读取落位后真实物理身份
-                    FileHandleIdentity newId = null;
+                    // P0-06：严格读取落位后真实物理身份，失败一律 fail-closed 冻结！
+                    FileHandleIdentity newId;
                     string newIdErr;
-                    _inspector.TryInspectPath(fullPath, out newId, out newIdErr);
-                    string newIdToken = newId != null ? newId.ToIdentityToken() : null;
+                    if (!_inspector.TryInspectPath(fullPath, out newId, out newIdErr) || newId == null)
+                    {
+                        entry.Phase = CaptureTxPhase.NeedsReview;
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "文件已落位但读取物理文件身份失败：" + (newIdErr ?? "返回空身份"));
+                        return new CaptureCommitResult
+                        {
+                            Success = false,
+                            FrozenForReview = true,
+                            FullPath = fullPath,
+                            RelativePath = relNorm,
+                            Error = "文件已落位但无法读取物理文件身份（已冻结待核对）：" + (newIdErr ?? "未知错误")
+                        };
+                    }
+                    string newIdToken = newId.ToIdentityToken();
+                    if (string.IsNullOrEmpty(newIdToken))
+                    {
+                        entry.Phase = CaptureTxPhase.NeedsReview;
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "文件物理身份标识为空");
+                        return new CaptureCommitResult
+                        {
+                            Success = false,
+                            FrozenForReview = true,
+                            FullPath = fullPath,
+                            RelativePath = relNorm,
+                            Error = "文件物理身份标识为空，已冻结待核对。"
+                        };
+                    }
                     entry.NewFileIdentity = newIdToken;
 
                     // 5. 记 ImageApplied
@@ -335,7 +400,8 @@ namespace InspectionWidget.Storage
                             pngBytes.Length, sha, newIdToken, out regErr))
                         {
                             entry.Phase = CaptureTxPhase.NeedsReview;
-                            TryUpsertQuietly(entry);
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            TryFreezeEntry(entry, "归属登记失败：" + regErr);
                             return new CaptureCommitResult
                             {
                                 Success = false,
@@ -348,14 +414,27 @@ namespace InspectionWidget.Storage
                     }
                     entry.Phase = CaptureTxPhase.OwnershipRegistered;
                     entry.UpdatedUtc = _clock.Now.ToUniversalTime();
-                    TryUpsertQuietly(entry);
+                    if (!_journal.TryUpsert(entry, out upsertErr))
+                    {
+                        TryFreezeEntry(entry, "写入 OwnershipRegistered 日志失败：" + upsertErr);
+                        return new CaptureCommitResult
+                        {
+                            Success = false,
+                            FrozenForReview = true,
+                            FullPath = fullPath,
+                            RelativePath = relNorm,
+                            Error = "写入 OwnershipRegistered 日志失败，已冻结待核对：" + upsertErr
+                        };
+                    }
                     InjectFault("after-ownership");
 
-                    // 7. 回调更新 progress.json（同一目录锁内）
-                    if (commitProgressCallback != null && !commitProgressCallback(relNorm, sha, pngBytes.Length))
+                    // 7. 回调更新 progress.json（同一目录锁内，携带真实 FileIdentity）
+                    if (commitProgressWithIdentityCallback != null
+                        && !commitProgressWithIdentityCallback(relNorm, sha, pngBytes.Length, newIdToken))
                     {
                         entry.Phase = CaptureTxPhase.NeedsReview;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "进度快照落盘失败");
                         return new CaptureCommitResult
                         {
                             Success = false,
@@ -367,7 +446,18 @@ namespace InspectionWidget.Storage
                     }
                     entry.Phase = CaptureTxPhase.ProgressCommitted;
                     entry.UpdatedUtc = _clock.Now.ToUniversalTime();
-                    TryUpsertQuietly(entry);
+                    if (!_journal.TryUpsert(entry, out upsertErr))
+                    {
+                        TryFreezeEntry(entry, "写入 ProgressCommitted 日志失败：" + upsertErr);
+                        return new CaptureCommitResult
+                        {
+                            Success = false,
+                            FrozenForReview = true,
+                            FullPath = fullPath,
+                            RelativePath = relNorm,
+                            Error = "写入 ProgressCommitted 日志失败，已冻结待核对：" + upsertErr
+                        };
+                    }
                     InjectFault("after-progress");
 
                     // 8. 记 Committed 并清理临时/备份
@@ -375,6 +465,7 @@ namespace InspectionWidget.Storage
                     entry.UpdatedUtc = _clock.Now.ToUniversalTime();
                     if (!_journal.TryUpsert(entry, out upsertErr))
                     {
+                        TryFreezeEntry(entry, "写入 Committed 终态失败：" + upsertErr);
                         return new CaptureCommitResult
                         {
                             Success = false,
@@ -401,25 +492,29 @@ namespace InspectionWidget.Storage
                 {
                     if (entry.Phase == CaptureTxPhase.Prepared)
                     {
-                        // 必须按磁盘真实状态判定是否已落位，严禁盲删后误报回滚
                         string diskSha;
                         bool existsNow = File.Exists(fullPath);
                         if (existsNow && TryComputeShaQuietly(fullPath, out diskSha)
                             && string.Equals(diskSha, sha, StringComparison.OrdinalIgnoreCase))
                         {
                             entry.Phase = CaptureTxPhase.NeedsReview;
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            TryFreezeEntry(entry, "提交中断且新图已落盘：" + ex.Message);
                         }
                         else
                         {
                             TryDeleteQuietly(tmpPath);
                             entry.Phase = CaptureTxPhase.RolledBack;
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            string ign;
+                            _journal.TryUpsert(entry, out ign);
                         }
-                        TryUpsertQuietly(entry);
                     }
                     else if (entry.Phase != CaptureTxPhase.Committed)
                     {
                         entry.Phase = CaptureTxPhase.NeedsReview;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "提交中断：" + ex.Message);
                     }
                     return new CaptureCommitResult
                     {
@@ -439,7 +534,8 @@ namespace InspectionWidget.Storage
             warnings = new List<string>();
             CaptureDirectoryLock dirLock;
             string lockErr;
-            if (!CaptureDirectoryLock.TryAcquire(rootPath, LockTimeout, out dirLock, out lockErr))
+            string metaDir = Path.GetDirectoryName(_journal.JournalPath);
+            if (!CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, LockTimeout, out dirLock, out lockErr))
             {
                 warnings.Add(lockErr);
                 return new List<CaptureTxJournalEntry>();
@@ -455,6 +551,89 @@ namespace InspectionWidget.Storage
         public List<CaptureTxJournalEntry> RecoverPendingTransactions(out List<string> warnings)
         {
             return RecoverPendingTransactions(Path.GetDirectoryName(_journal.JournalPath), out warnings);
+        }
+
+        /// <summary>查询当前是否存在针对指定路径或 CaptureId 的持久化冻结记录（供打包/界面校验）。</summary>
+        public bool IsFrozenFor(string rootPath, string relativePath, string captureId, out string error)
+        {
+            error = null;
+            CaptureTxJournalDoc doc;
+            if (!_journal.TryLoad(out doc, out error))
+                return true;
+            return CaptureTransactionJournal.IsFrozenFor(doc, rootPath, relativePath, captureId);
+        }
+
+        /// <summary>读取当前持久化冻结清单。</summary>
+        public List<CaptureFrozenItem> GetFrozenItems(out string error)
+        {
+            error = null;
+            CaptureTxJournalDoc doc;
+            if (!_journal.TryLoad(out doc, out error))
+                return new List<CaptureFrozenItem>();
+            return doc.FrozenItems != null ? new List<CaptureFrozenItem>(doc.FrozenItems) : new List<CaptureFrozenItem>();
+        }
+
+        /// <summary>仅限人工核对后的显式解冻入口：绝不由保存其他设备或启动重载自动触发。</summary>
+        public bool TryUnfreezeItem(string rootPath, string relativePath, string captureId, out string error)
+        {
+            error = null;
+            CaptureDirectoryLock dirLock;
+            CaptureTxJournalDoc doc;
+            bool frozen;
+            if (!TryEnterLockedTransaction(rootPath, out dirLock, out doc, out error, out frozen))
+                return false;
+
+            using (dirLock)
+            {
+                string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
+                string normRel = (relativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+                StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                int removed = 0;
+                if (doc.FrozenItems != null)
+                {
+                    removed += doc.FrozenItems.RemoveAll(delegate(CaptureFrozenItem f)
+                    {
+                        if (!string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), normRoot, StringComparison.Ordinal))
+                            return false;
+                        bool matchRel = !string.IsNullOrEmpty(normRel)
+                            && string.Equals((f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp);
+                        bool matchId = !string.IsNullOrEmpty(captureId)
+                            && (string.Equals(f.CaptureId, captureId, StringComparison.Ordinal)
+                                || string.Equals(f.PreviousCaptureId, captureId, StringComparison.Ordinal));
+                        return matchRel || matchId;
+                    });
+                }
+                if (doc.Entries != null)
+                {
+                    for (int i = 0; i < doc.Entries.Count; i++)
+                    {
+                        CaptureTxJournalEntry e = doc.Entries[i];
+                        if (e.Phase != CaptureTxPhase.NeedsReview) continue;
+                        if (!string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal))
+                            continue;
+                        bool matchRel = !string.IsNullOrEmpty(normRel)
+                            && string.Equals((e.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp);
+                        bool matchId = !string.IsNullOrEmpty(captureId)
+                            && (string.Equals(e.CaptureId, captureId, StringComparison.Ordinal)
+                                || string.Equals(e.PreviousCaptureId, captureId, StringComparison.Ordinal));
+                        if (matchRel || matchId)
+                        {
+                            e.Phase = CaptureTxPhase.RolledBack;
+                            e.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            removed++;
+                        }
+                    }
+                }
+                if (removed == 0)
+                {
+                    error = "未找到匹配的冻结记录。";
+                    return false;
+                }
+                return _journal.TrySave(doc, out error);
+            }
         }
 
         /// <summary>事务化撤回：同锁 + 日志 + 归属校验 + 移入同卷受保护撤回备份区 + 备份摘要核验 + 进度回调。</summary>
@@ -502,29 +681,18 @@ namespace InspectionWidget.Storage
                 return false;
 
             CaptureDirectoryLock dirLock;
-            string lockErr;
-            if (!CaptureDirectoryLock.TryAcquire(rootPath, LockTimeout, out dirLock, out lockErr))
-            {
-                error = lockErr;
+            CaptureTxJournalDoc doc;
+            bool frozen;
+            if (!TryEnterLockedTransaction(rootPath, out dirLock, out doc, out error, out frozen))
                 return false;
-            }
+
             using (dirLock)
             {
-                if (dirLock.WasAbandoned)
+                if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, record.RelativePath, record.CaptureId))
                 {
-                    List<string> recWarnings;
-                    bool corrupted;
-                    _recovery.RecoverLocked(out recWarnings, out corrupted);
-                    if (corrupted)
-                    {
-                        error = _journal.FrozenReason;
-                        return false;
-                    }
-                }
-
-                CaptureTxJournalDoc doc;
-                if (!_journal.TryLoad(out doc, out error))
+                    error = "该文件存在未解决的冻结事务，已拒绝撤回，请先人工核对。";
                     return false;
+                }
 
                 if (validateStateUnderLock != null)
                 {
@@ -541,7 +709,7 @@ namespace InspectionWidget.Storage
                 string verifyReason;
                 CaptureOwnershipKind kind = _verifier.VerifyAndReadOwnedFile(
                     record.CaptureId, rootPath, record.DeviceId, date, record.RelativePath,
-                    true, false, out origBytes, out origId, out verifyReason);
+                    true, true, out origBytes, out origId, out verifyReason);
                 if (kind != CaptureOwnershipKind.Owned)
                 {
                     error = "未通过归属验证（" + (verifyReason ?? kind.ToString()) + "），拒绝移入撤回区。";
@@ -577,7 +745,20 @@ namespace InspectionWidget.Storage
 
                 try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(backupFull));
+                    string withdrawnRootDir = Path.Combine(Path.GetFullPath(rootPath), WithdrawnFolderName);
+                    string backupDir = Path.GetDirectoryName(backupFull);
+                    Directory.CreateDirectory(withdrawnRootDir);
+                    string aclErr;
+                    if (!TryApplyCurrentUserOnlyAcl(withdrawnRootDir, out aclErr))
+                    {
+                        entry.Phase = CaptureTxPhase.RolledBack;
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        string ign;
+                        _journal.TryUpsert(entry, out ign);
+                        error = "无法为撤回备份区设置当前用户专属访问控制：" + aclErr;
+                        return false;
+                    }
+                    Directory.CreateDirectory(backupDir);
                     File.Move(fullPath, backupFull);
                     InjectFault("after-move");
 
@@ -587,14 +768,21 @@ namespace InspectionWidget.Storage
                         || !string.Equals(bakSha, origSha, StringComparison.OrdinalIgnoreCase))
                     {
                         entry.Phase = CaptureTxPhase.NeedsReview;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "撤回备份摘要校验失败");
                         error = "撤回备份摘要校验失败，已冻结待人工核对。";
                         return false;
                     }
 
                     entry.Phase = CaptureTxPhase.ImageApplied;
                     entry.UpdatedUtc = _clock.Now.ToUniversalTime();
-                    TryUpsertQuietly(entry);
+                    string appliedErr;
+                    if (!_journal.TryUpsert(entry, out appliedErr))
+                    {
+                        TryFreezeEntry(entry, "撤回 ImageApplied 日志写入失败：" + appliedErr);
+                        error = "撤回日志写入失败，已冻结：" + appliedErr;
+                        return false;
+                    }
 
                     if (commitProgressCallback != null && !commitProgressCallback(relBackup))
                     {
@@ -604,12 +792,17 @@ namespace InspectionWidget.Storage
                             if (!File.Exists(fullPath) && File.Exists(backupFull))
                                 File.Move(backupFull, fullPath);
                             entry.Phase = CaptureTxPhase.RolledBack;
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            string rbErr;
+                            if (!_journal.TryUpsert(entry, out rbErr))
+                                TryFreezeEntry(entry, "撤回回滚日志失败：" + rbErr);
                         }
-                        catch
+                        catch (Exception rbEx)
                         {
                             entry.Phase = CaptureTxPhase.NeedsReview;
+                            entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                            TryFreezeEntry(entry, "撤回回滚失败：" + rbEx.Message);
                         }
-                        TryUpsertQuietly(entry);
                         error = "撤回进度落盘失败，未完成撤回。";
                         return false;
                     }
@@ -619,6 +812,7 @@ namespace InspectionWidget.Storage
                     string commitErr;
                     if (!_journal.TryUpsert(entry, out commitErr))
                     {
+                        TryFreezeEntry(entry, "撤回提交日志失败：" + commitErr);
                         error = "撤回事务日志提交失败：" + commitErr;
                         return false;
                     }
@@ -629,14 +823,15 @@ namespace InspectionWidget.Storage
                 catch (Exception ex)
                 {
                     entry.Phase = CaptureTxPhase.NeedsReview;
-                    TryUpsertQuietly(entry);
+                    entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                    TryFreezeEntry(entry, "移入撤回备份区异常：" + ex.Message);
                     error = "移入撤回备份区失败：" + ex.Message;
                     return false;
                 }
             }
         }
 
-        /// <summary>事务化原位恢复：校验备份 SHA-256 + 句柄身份 + 不覆盖目标 + 重登记归属 + 进度回调。</summary>
+        /// <summary>事务化原位恢复：严格校验受保护撤回索引 + 指定子目录 + 原卷 + SHA-256 + 落位后身份与摘要复核。</summary>
         public bool TryRestoreWithdrawnFile(
             CaptureRecord record,
             string rootPath,
@@ -666,37 +861,43 @@ namespace InspectionWidget.Storage
                 return false;
             }
 
-            string backupFull;
             string origFull;
-            if (!OwnedFileVerifier.TryResolveSafePath(rootPath, record.WithdrawnBackupRelativePath, _inspector, out backupFull, out error))
-                return false;
             if (!OwnedFileVerifier.TryResolveSafePath(rootPath, record.RelativePath, _inspector, out origFull, out error))
+                return false;
+            string expectedFileName = Path.GetFileName(origFull);
+            string expectedSubPrefix = WithdrawnFolderName + "/";
+            string relBakNorm = record.WithdrawnBackupRelativePath.Replace('\\', '/').TrimStart('/');
+            if (!relBakNorm.StartsWith(expectedSubPrefix, StringComparison.OrdinalIgnoreCase)
+                || !relBakNorm.EndsWith("/" + record.CaptureId + "-" + expectedFileName, StringComparison.Ordinal))
+            {
+                error = "撤回备份路径不符合受保护撤回子目录与命名规范，已拒绝恢复。";
+                return false;
+            }
+
+            string backupFull;
+            if (!OwnedFileVerifier.TryResolveSafePath(rootPath, relBakNorm, _inspector, out backupFull, out error))
                 return false;
 
             CaptureDirectoryLock dirLock;
-            string lockErr;
-            if (!CaptureDirectoryLock.TryAcquire(rootPath, LockTimeout, out dirLock, out lockErr))
-            {
-                error = lockErr;
+            CaptureTxJournalDoc doc;
+            bool frozen;
+            if (!TryEnterLockedTransaction(rootPath, out dirLock, out doc, out error, out frozen))
                 return false;
-            }
+
             using (dirLock)
             {
-                if (dirLock.WasAbandoned)
+                if (CaptureTransactionJournal.IsFrozenFor(doc, rootPath, record.RelativePath, record.CaptureId))
                 {
-                    List<string> recWarnings;
-                    bool corrupted;
-                    _recovery.RecoverLocked(out recWarnings, out corrupted);
-                    if (corrupted)
-                    {
-                        error = _journal.FrozenReason;
-                        return false;
-                    }
+                    error = "该文件存在未解决的冻结事务，已拒绝恢复，请先人工核对。";
+                    return false;
                 }
 
-                CaptureTxJournalDoc doc;
-                if (!_journal.TryLoad(out doc, out error))
+                // 严格校验受保护撤回索引存在对应的已提交撤回记录
+                if (!HasCommittedWithdrawEntry(doc, rootPath, record.CaptureId, record.RelativePath, relBakNorm, record.Sha256Hex))
+                {
+                    error = "未在受保护撤回事务索引中找到匹配的撤回凭证，已拒绝恢复。";
                     return false;
+                }
 
                 if (validateStateUnderLock != null)
                 {
@@ -719,26 +920,55 @@ namespace InspectionWidget.Storage
                     return false;
                 }
 
-                // 严格核验备份句柄与 SHA-256
+                // 严格核验备份句柄、原卷、PNG 解码与 SHA-256
                 string bakSha;
                 long bakLen;
+                FileHandleIdentity bakId;
                 try
                 {
-                    FileHandleIdentity bakId;
-                    if (!_inspector.TryInspectPath(backupFull, out bakId, out error))
+                    if (!_inspector.TryInspectPath(backupFull, out bakId, out error) || bakId == null)
                         return false;
                     if (!PlatformFileIdentityInspector.IsPathWithinRoot(rootPath, bakId.FinalPath))
                     {
                         error = "撤回备份解析路径越界，已拒绝恢复。";
                         return false;
                     }
+                    // 确认备份仍在原卷（与根目录所在卷一致）
+                    string rootFinal;
+                    string rootFinalErr;
+                    if (PlatformFileIdentityInspector.TryResolveDirectoryFinalPath(rootPath, out rootFinal, out rootFinalErr)
+                        && !PlatformFileIdentityInspector.IsPathWithinRoot(rootFinal, bakId.FinalPath))
+                    {
+                        error = "撤回备份不在原根目录同一卷/路径内，已拒绝恢复。";
+                        return false;
+                    }
+
                     using (var fs = new FileStream(backupFull, FileMode.Open, FileAccess.Read, FileShare.Read))
                     {
                         FileHandleIdentity streamId;
-                        if (!_inspector.TryInspectOpenStream(fs, backupFull, out streamId, out error))
+                        if (!_inspector.TryInspectOpenStream(fs, backupFull, out streamId, out error) || streamId == null)
                             return false;
-                        bakLen = fs.Length;
-                        bakSha = OwnedFileVerifier.ComputeSha256Hex(fs);
+                        if (Environment.OSVersion.Platform == PlatformID.Win32NT
+                            && bakId.VolumeSerialNumber != streamId.VolumeSerialNumber)
+                        {
+                            error = "撤回备份卷序列号校验不一致，已拒绝恢复。";
+                            return false;
+                        }
+                        byte[] bytes = new byte[fs.Length];
+                        int offset = 0;
+                        while (offset < bytes.Length)
+                        {
+                            int r = fs.Read(bytes, offset, bytes.Length - offset);
+                            if (r <= 0) break;
+                            offset += r;
+                        }
+                        if (offset != bytes.Length || !OwnedFileVerifier.IsValidPngBytes(bytes))
+                        {
+                            error = "撤回备份不是有效的 PNG 图片，已拒绝恢复。";
+                            return false;
+                        }
+                        bakLen = bytes.LongLength;
+                        bakSha = OwnedFileVerifier.ComputeSha256Hex(bytes);
                     }
                 }
                 catch (Exception ex)
@@ -764,7 +994,7 @@ namespace InspectionWidget.Storage
                     DateKey = date.ToString("yyyy-MM-dd"),
                     RootPath = rootPath,
                     RelativePath = record.RelativePath.Replace('\\', '/'),
-                    WithdrawnBackupRelativePath = record.WithdrawnBackupRelativePath,
+                    WithdrawnBackupRelativePath = relBakNorm,
                     ExpectedTargetSha256 = bakSha,
                     Sha256Hex = bakSha,
                     LengthBytes = bakLen,
@@ -780,14 +1010,39 @@ namespace InspectionWidget.Storage
                     Directory.CreateDirectory(Path.GetDirectoryName(origFull));
                     File.Move(backupFull, origFull);
 
-                    FileHandleIdentity restoredId = null;
+                    // P0-06：恢复落位后强制复核文件物理身份与 SHA-256！
+                    FileHandleIdentity restoredId;
                     string idErr;
-                    _inspector.TryInspectPath(origFull, out restoredId, out idErr);
-                    string restoredToken = restoredId != null ? restoredId.ToIdentityToken() : null;
+                    if (!_inspector.TryInspectPath(origFull, out restoredId, out idErr) || restoredId == null)
+                    {
+                        entry.Phase = CaptureTxPhase.NeedsReview;
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "恢复落位后无法读取物理身份：" + (idErr ?? "空身份"));
+                        error = "恢复落位后无法核验物理文件身份，已冻结待核对：" + (idErr ?? "未知错误");
+                        return false;
+                    }
+                    string restoredSha;
+                    if (!TryComputeShaQuietly(origFull, out restoredSha)
+                        || !string.Equals(restoredSha, bakSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        entry.Phase = CaptureTxPhase.NeedsReview;
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "恢复落位后 SHA-256 复核失败");
+                        error = "恢复落位后 SHA-256 复核失败，已冻结待核对。";
+                        return false;
+                    }
 
+                    string restoredToken = restoredId.ToIdentityToken();
                     entry.Phase = CaptureTxPhase.ImageApplied;
                     entry.NewFileIdentity = restoredToken;
-                    TryUpsertQuietly(entry);
+                    entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                    string appliedErr;
+                    if (!_journal.TryUpsert(entry, out appliedErr))
+                    {
+                        TryFreezeEntry(entry, "恢复 ImageApplied 日志写入失败：" + appliedErr);
+                        error = "恢复日志写入失败，已冻结：" + appliedErr;
+                        return false;
+                    }
 
                     string regErr;
                     if (!_verifier.RegisterOwnedFile(
@@ -795,7 +1050,8 @@ namespace InspectionWidget.Storage
                         bakLen, bakSha, restoredToken, out regErr))
                     {
                         entry.Phase = CaptureTxPhase.NeedsReview;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "恢复归属重新登记失败：" + regErr);
                         error = "文件已移回但归属重新登记失败，已冻结待核对：" + regErr;
                         return false;
                     }
@@ -803,7 +1059,8 @@ namespace InspectionWidget.Storage
                     if (commitProgressCallback != null && !commitProgressCallback(entry.RelativePath, bakSha, bakLen))
                     {
                         entry.Phase = CaptureTxPhase.NeedsReview;
-                        TryUpsertQuietly(entry);
+                        entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                        TryFreezeEntry(entry, "恢复进度落盘失败");
                         error = "原位恢复进度落盘失败，已冻结待核对。";
                         return false;
                     }
@@ -813,6 +1070,7 @@ namespace InspectionWidget.Storage
                     string commitErr;
                     if (!_journal.TryUpsert(entry, out commitErr))
                     {
+                        TryFreezeEntry(entry, "原位恢复提交日志失败：" + commitErr);
                         error = "原位恢复事务提交失败：" + commitErr;
                         return false;
                     }
@@ -821,32 +1079,118 @@ namespace InspectionWidget.Storage
                 catch (Exception ex)
                 {
                     entry.Phase = CaptureTxPhase.NeedsReview;
-                    TryUpsertQuietly(entry);
+                    entry.UpdatedUtc = _clock.Now.ToUniversalTime();
+                    TryFreezeEntry(entry, "原位恢复异常：" + ex.Message);
                     error = "原位恢复失败：" + ex.Message;
                     return false;
                 }
             }
         }
 
-        private static bool HasFrozenTransactionForPath(CaptureTxJournalDoc doc, string rootPath, string relPath)
+        /// <summary>P2-01 单一权威前置入口：固定锁序加锁、废弃锁先恢复、加载并校验日志完整性。</summary>
+        private bool TryEnterLockedTransaction(
+            string rootPath,
+            out CaptureDirectoryLock dirLock,
+            out CaptureTxJournalDoc doc,
+            out string error,
+            out bool frozen)
+        {
+            dirLock = null;
+            doc = null;
+            error = null;
+            frozen = false;
+
+            string metaDir = Path.GetDirectoryName(_journal.JournalPath);
+            if (!CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, LockTimeout, out dirLock, out error))
+                return false;
+
+            if (dirLock.WasAbandoned)
+            {
+                List<string> recWarnings;
+                bool corrupted;
+                _recovery.RecoverLocked(out recWarnings, out corrupted);
+                if (corrupted)
+                {
+                    frozen = true;
+                    error = _journal.FrozenReason;
+                    dirLock.Dispose();
+                    dirLock = null;
+                    return false;
+                }
+            }
+
+            if (!_journal.TryLoad(out doc, out error))
+            {
+                frozen = true;
+                dirLock.Dispose();
+                dirLock = null;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool HasCommittedWithdrawEntry(
+            CaptureTxJournalDoc doc,
+            string rootPath,
+            string captureId,
+            string relPath,
+            string relBackupPath,
+            string expectedSha)
         {
             if (doc == null || doc.Entries == null) return false;
             string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
             string normRel = (relPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            string normBak = (relBackupPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
             StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            for (int i = 0; i < doc.Entries.Count; i++)
+            for (int i = doc.Entries.Count - 1; i >= 0; i--)
             {
                 CaptureTxJournalEntry e = doc.Entries[i];
-                if (e.Phase == CaptureTxPhase.NeedsReview
+                if (e.OperationType == CaptureTxOperationType.Withdraw
+                    && e.Phase == CaptureTxPhase.Committed
                     && string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal)
-                    && string.Equals((e.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp))
+                    && string.Equals(e.CaptureId, captureId, StringComparison.Ordinal)
+                    && string.Equals((e.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp)
+                    && string.Equals((e.WithdrawnBackupRelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normBak, cmp)
+                    && (string.IsNullOrEmpty(expectedSha)
+                        || string.Equals(e.Sha256Hex, expectedSha, StringComparison.OrdinalIgnoreCase)))
                 {
                     return true;
                 }
             }
             return false;
+        }
+
+        private static bool TryApplyCurrentUserOnlyAcl(string dirPath, out string error)
+        {
+            error = null;
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                return true;
+            try
+            {
+                var identity = WindowsIdentity.GetCurrent();
+                if (identity == null || identity.User == null)
+                {
+                    error = "无法获取当前 Windows 用户 SID。";
+                    return false;
+                }
+                var security = new DirectorySecurity();
+                security.SetAccessRuleProtection(true, false);
+                security.AddAccessRule(new FileSystemAccessRule(
+                    identity.User,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                Directory.SetAccessControl(dirPath, security);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         private static void ReplaceFilePreservingBackup(string sourceTmp, string dest, string backup)
@@ -856,15 +1200,31 @@ namespace InspectionWidget.Storage
                 File.Replace(sourceTmp, dest, backup, true);
                 return;
             }
-            if (File.Exists(dest) && !string.IsNullOrEmpty(backup))
-            {
-                TryDeleteQuietly(backup);
-                File.Copy(dest, backup, false);
-            }
-            // POSIX rename(2) 原子覆盖，Mono File.Move 目标存在时先备份再替换
+            // POSIX 安全替换：先移走旧文件至备份，再落位新文件，失败立即回滚旧文件（绝不先删后移！）
             if (File.Exists(dest))
-                File.Delete(dest);
-            File.Move(sourceTmp, dest);
+            {
+                if (!string.IsNullOrEmpty(backup))
+                {
+                    TryDeleteQuietly(backup);
+                    File.Move(dest, backup);
+                }
+                else
+                {
+                    File.Delete(dest);
+                }
+            }
+            try
+            {
+                File.Move(sourceTmp, dest);
+            }
+            catch
+            {
+                if (!string.IsNullOrEmpty(backup) && !File.Exists(dest) && File.Exists(backup))
+                {
+                    try { File.Move(backup, dest); } catch { }
+                }
+                throw;
+            }
         }
 
         private void InjectFault(string stage)
@@ -874,10 +1234,18 @@ namespace InspectionWidget.Storage
                 hook(stage);
         }
 
-        private void TryUpsertQuietly(CaptureTxJournalEntry entry)
+        private void TryFreezeEntry(CaptureTxJournalEntry entry, string reason)
         {
-            string ignored;
-            try { _journal.TryUpsert(entry, out ignored); } catch { }
+            string err;
+            try
+            {
+                if (!_journal.TryUpsert(entry, true, reason, out err))
+                    _journal.Freeze("写入冻结记录失败：" + err);
+            }
+            catch (Exception ex)
+            {
+                _journal.Freeze("写入冻结记录异常：" + ex.Message);
+            }
         }
 
         private bool TryComputeShaQuietly(string path, out string shaHex)

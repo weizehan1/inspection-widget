@@ -19,14 +19,18 @@ namespace InspectionWidget.Storage
     {
         private static readonly object RegistryGate = new object();
         private static readonly Dictionary<string, object> InProcessGates = new Dictionary<string, object>(StringComparer.Ordinal);
+        [ThreadStatic]
+        private static Dictionary<string, int> _threadHeldCounts;
 
         public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
 
         private readonly object _inProcessGate;
         private readonly bool _inProcessAcquired;
+        private readonly bool _isReentrant;
         private FileStream _lockFile;
         private Mutex _mutex;
         private bool _mutexAcquired;
+        private CaptureDirectoryLock _nestedLock;
         private bool _disposed;
 
         public bool WasAbandoned { get; private set; }
@@ -39,7 +43,8 @@ namespace InspectionWidget.Storage
             FileStream lockFile,
             Mutex mutex,
             bool mutexAcquired,
-            bool wasAbandoned)
+            bool wasAbandoned,
+            bool isReentrant = false)
         {
             CanonicalKey = canonicalKey;
             _inProcessGate = inProcessGate;
@@ -48,6 +53,51 @@ namespace InspectionWidget.Storage
             _mutex = mutex;
             _mutexAcquired = mutexAcquired;
             WasAbandoned = wasAbandoned;
+            _isReentrant = isReentrant;
+        }
+
+        /// <summary>为指定截图根目录生成隔离的元数据子目录（避免不同根目录共用无隔离日志/索引）。</summary>
+        public static string BuildIsolatedMetadataDir(string baseAppDataDir, string rootPath)
+        {
+            string scope = NormalizeScopeKey(rootPath);
+            string hash = BuildScopeHash(scope);
+            return Path.Combine(baseAppDataDir ?? ".", "roots", hash);
+        }
+
+        /// <summary>固定锁序获取「规范根目录锁 + 共享元数据锁」（防死锁按字典序排序）。</summary>
+        public static bool TryAcquirePair(
+            string rootPath,
+            string metadataDir,
+            TimeSpan timeout,
+            out CaptureDirectoryLock handle,
+            out string error)
+        {
+            handle = null;
+            error = null;
+            string rootKey = NormalizeScopeKey(rootPath);
+            string metaKey = string.IsNullOrWhiteSpace(metadataDir) ? rootKey : NormalizeScopeKey(metadataDir);
+            if (string.Equals(rootKey, metaKey, StringComparison.Ordinal))
+                return TryAcquire(rootPath, timeout, out handle, out error);
+
+            bool rootFirst = string.CompareOrdinal(rootKey, metaKey) < 0;
+            string firstPath = rootFirst ? rootPath : metadataDir;
+            string secondPath = rootFirst ? metadataDir : rootPath;
+
+            CaptureDirectoryLock first;
+            if (!TryAcquire(firstPath, timeout, out first, out error))
+                return false;
+
+            CaptureDirectoryLock second;
+            if (!TryAcquire(secondPath, timeout, out second, out error))
+            {
+                first.Dispose();
+                return false;
+            }
+
+            first._nestedLock = second;
+            first.WasAbandoned = first.WasAbandoned || second.WasAbandoned;
+            handle = first;
+            return true;
         }
 
         public static string NormalizeScopeKey(string rootOrJournalDir)
@@ -102,6 +152,19 @@ namespace InspectionWidget.Storage
             handle = null;
             error = null;
             string canonicalKey = NormalizeScopeKey(rootPath);
+
+            // 同线程重入支持：避免回调内嵌套获取同一规范键时 POSIX FileShare.None 自锁超时，
+            // 跨线程与跨进程仍严格互斥。
+            if (_threadHeldCounts == null)
+                _threadHeldCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            int heldCount;
+            if (_threadHeldCounts.TryGetValue(canonicalKey, out heldCount) && heldCount > 0)
+            {
+                _threadHeldCounts[canonicalKey] = heldCount + 1;
+                handle = new CaptureDirectoryLock(canonicalKey, null, false, null, null, false, false, true);
+                return true;
+            }
+
             object gate;
             lock (RegistryGate)
             {
@@ -189,7 +252,8 @@ namespace InspectionWidget.Storage
                     }
                 }
 
-                handle = new CaptureDirectoryLock(canonicalKey, gate, true, lockFile, mutex, mutexAcquired, wasAbandoned);
+                _threadHeldCounts[canonicalKey] = 1;
+                handle = new CaptureDirectoryLock(canonicalKey, gate, true, lockFile, mutex, mutexAcquired, wasAbandoned, false);
                 lockFile = null;
                 mutex = null;
                 inProcessAcquired = false;
@@ -225,6 +289,25 @@ namespace InspectionWidget.Storage
         {
             if (_disposed) return;
             _disposed = true;
+            if (_nestedLock != null)
+            {
+                try { _nestedLock.Dispose(); } catch { }
+                _nestedLock = null;
+            }
+            if (_isReentrant)
+            {
+                if (_threadHeldCounts != null)
+                {
+                    int held;
+                    if (_threadHeldCounts.TryGetValue(CanonicalKey, out held) && held > 1)
+                        _threadHeldCounts[CanonicalKey] = held - 1;
+                    else
+                        _threadHeldCounts.Remove(CanonicalKey);
+                }
+                return;
+            }
+            if (_threadHeldCounts != null)
+                _threadHeldCounts.Remove(CanonicalKey);
             try
             {
                 if (_mutex != null)

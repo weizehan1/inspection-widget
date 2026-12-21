@@ -112,10 +112,24 @@ namespace InspectionWidget.Planning
             get { return new InspectionPlanToken(_date, _roundId); }
         }
 
-        /// <summary>本轮已保存的成功截图路径（按记录顺序，去重）。</summary>
+        /// <summary>本轮已保存的成功截图路径（按记录顺序，去重，严格剥离外来隔离路径）。</summary>
         public IEnumerable<string> SavedPaths
         {
-            get { return _savedPaths.ToArray(); }
+            get
+            {
+                if (_legacyExternalPaths.Count == 0)
+                    return _savedPaths.ToArray();
+                var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _legacyExternalPaths.Count; i++)
+                    excluded.Add(_legacyExternalPaths[i].Replace('\\', '/'));
+                var clean = new List<string>(_savedPaths.Count);
+                for (int i = 0; i < _savedPaths.Count; i++)
+                {
+                    if (!excluded.Contains(_savedPaths[i].Replace('\\', '/')))
+                        clean.Add(_savedPaths[i]);
+                }
+                return clean.ToArray();
+            }
         }
 
         public int Revision
@@ -162,6 +176,85 @@ namespace InspectionWidget.Planning
                     return kv.Key;
             }
             return null;
+        }
+
+        /// <summary>
+        /// 统一设备 ID 权威源（P0-03）：若配置中已存在设备绑定 ID，直接沿用该稳定 ID，
+        /// 消除 SettingsDraft 与 InspectionPlan 各自生成不同 GUID 导致的引用失配。
+        /// </summary>
+        public void SyncDeviceIdsFromBindings(IEnumerable<DeviceBindingEntry> bindings)
+        {
+            if (bindings == null) return;
+            foreach (DeviceBindingEntry b in bindings)
+            {
+                if (b == null || string.IsNullOrWhiteSpace(b.DeviceName) || string.IsNullOrWhiteSpace(b.DeviceId))
+                    continue;
+                string key = b.DeviceName.Trim();
+                string existingId;
+                if (!_deviceIds.TryGetValue(key, out existingId) || string.IsNullOrWhiteSpace(existingId))
+                {
+                    _deviceIds[key] = b.DeviceId;
+                }
+                else if (!string.Equals(existingId, b.DeviceId, StringComparison.Ordinal))
+                {
+                    // 以配置稳定 DeviceId 为唯一权威并同步历史记录引用
+                    _deviceIds[key] = b.DeviceId;
+                    for (int i = 0; i < _captureRecords.Count; i++)
+                    {
+                        if (string.Equals(_captureRecords[i].DeviceId, existingId, StringComparison.Ordinal))
+                            _captureRecords[i].DeviceId = b.DeviceId;
+                    }
+                    string latestCap;
+                    if (_latestCaptureByDevice.TryGetValue(existingId, out latestCap))
+                    {
+                        _latestCaptureByDevice.Remove(existingId);
+                        _latestCaptureByDevice[b.DeviceId] = latestCap;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 焦点区「下一台预告」与保存后「自动推进」共用同一顺序游标算法（P0-03）：
+        /// 从 currentIndex + 1 开始循环查找首个未点设备；例如跳过 A 到 B 预告 C，保存 B 后推进到 C，绝不跳回 A。
+        /// </summary>
+        public static int ResolveNextUnvisitedIndex(IReadOnlyList<string> devices, int currentIndex, Func<string, bool> isVisited)
+        {
+            if (devices == null || devices.Count == 0 || isVisited == null)
+                return -1;
+            int count = devices.Count;
+            int start = (currentIndex < 0 || currentIndex >= count) ? -1 : currentIndex;
+            for (int offset = 1; offset <= count; offset++)
+            {
+                int idx = (start + offset + count) % count;
+                if (!isVisited(devices[idx]))
+                    return idx;
+            }
+            return -1;
+        }
+
+        public string ResolveNextUnvisitedDevice(string currentDevice)
+        {
+            if (_devices.Count == 0) return null;
+            int curIdx = IndexOfDevice(currentDevice);
+            int nextIdx = ResolveNextUnvisitedIndex(_devices, curIdx, IsVisited);
+            return nextIdx >= 0 ? _devices[nextIdx] : null;
+        }
+
+        /// <summary>获取仅属于当前轮次的截图记录（与按日历史区分）。</summary>
+        public List<CaptureRecord> GetCurrentRoundRecords()
+        {
+            var result = new List<CaptureRecord>();
+            for (int i = 0; i < _captureRecords.Count; i++)
+            {
+                CaptureRecord r = _captureRecords[i];
+                if (string.IsNullOrEmpty(r.RoundId)
+                    || string.Equals(r.RoundId, _roundId, StringComparison.Ordinal))
+                {
+                    result.Add(r.Clone());
+                }
+            }
+            return result;
         }
 
         public void SyncCaptureRecords(IEnumerable<CaptureRecord> records, int revision, string lastOperationId)
@@ -658,13 +751,24 @@ namespace InspectionWidget.Planning
                 }
             }
             _legacyExternalPaths.Clear();
+            var externalSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (snapshot.LegacyExternalPaths != null)
             {
                 for (int i = 0; i < snapshot.LegacyExternalPaths.Count; i++)
                 {
                     if (!string.IsNullOrWhiteSpace(snapshot.LegacyExternalPaths[i]))
+                    {
                         _legacyExternalPaths.Add(snapshot.LegacyExternalPaths[i]);
+                        externalSet.Add(snapshot.LegacyExternalPaths[i].Replace('\\', '/'));
+                    }
                 }
+            }
+            if (externalSet.Count > 0)
+            {
+                _savedPaths.RemoveAll(delegate(string p)
+                {
+                    return !string.IsNullOrWhiteSpace(p) && externalSet.Contains(p.Replace('\\', '/'));
+                });
             }
             _revision = Math.Max(0, snapshot.Revision);
             _lastOperationId = snapshot.LastOperationId;

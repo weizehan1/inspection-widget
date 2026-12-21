@@ -115,6 +115,7 @@ namespace InspectionWidget.Config
         public void LoadFrom(AppConfig config)
         {
             if (config == null) config = AppConfig.CreateDefault();
+            config.EnsureStableIds();
             Devices.RaiseListChangedEvents = false;
             try
             {
@@ -409,9 +410,20 @@ namespace InspectionWidget.Config
                 if (b != null && string.Equals(b.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase))
                     return b;
             }
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < DeviceBindings.Count; i++)
+            {
+                if (DeviceBindings[i] != null && !string.IsNullOrEmpty(DeviceBindings[i].DeviceId))
+                    usedIds.Add(DeviceBindings[i].DeviceId);
+            }
+            string newId;
+            do
+            {
+                newId = "dev-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            } while (usedIds.Contains(newId));
             var created = new DeviceBindingEntry
             {
-                DeviceId = "dev-" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                DeviceId = newId,
                 DeviceName = trimmed
             };
             DeviceBindings.Add(created);

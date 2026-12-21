@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using InspectionWidget.Planning;
 
 namespace InspectionWidget.Storage
@@ -11,6 +12,17 @@ namespace InspectionWidget.Storage
         public string EntryName { get; set; }
         public uint SizeBytes { get; set; }
         public uint Crc32 { get; set; }
+    }
+
+    public sealed class DailyZipManifestEntry
+    {
+        public string CaptureId { get; set; }
+        public int Revision { get; set; }
+        public string Sha256Hex { get; set; }
+        public string EntryName { get; set; }
+        public string DeviceId { get; set; }
+        public string DeviceName { get; set; }
+        public long LengthBytes { get; set; }
     }
 
     public sealed class DailyZipPreviewItem
@@ -28,11 +40,15 @@ namespace InspectionWidget.Storage
         public string Error { get; set; }
         public readonly List<DailyZipPreviewItem> Included = new List<DailyZipPreviewItem>();
         public readonly List<DailyZipPreviewItem> Excluded = new List<DailyZipPreviewItem>();
+        /// <summary>预览确认时固化的精确清单快照：导出前必须逐项强一致核对，任一项变动即中止！</summary>
+        public readonly List<DailyZipManifestEntry> Manifest = new List<DailyZipManifestEntry>();
     }
 
     public sealed class DailyZipExportResult
     {
         public bool Success { get; set; }
+        public bool Cancelled { get; set; }
+        public bool ManifestStale { get; set; }
         public string OutputZipPath { get; set; }
         public int IncludedFileCount { get; set; }
         public int SkippedCount { get; set; }
@@ -41,16 +57,21 @@ namespace InspectionWidget.Storage
     }
 
     /// <summary>
-    /// 零第三方依赖、流式合规「打包今日截图 ZIP」导出器（P0-07）：
-    /// - 打包前预览纳入/排除清单与原因；
-    /// - 禁止输出路径落入截图源根目录之内；
-    /// - 导出时在统一目录锁内单次打开句柄并将已核验字节读入受保护快照，同一份字节同时计算 CRC32 与写入临时 ZIP；
-    /// - 写入同卷临时 ZIP（Flush(true)）后用独立 ZIP 读取器逐条复核条目数、文件名、大小与 CRC32；
-    /// - 原子替换发布（Windows 使用 File.Replace 保留旧包直至成功，严禁先删后移）。
+    /// 零第三方依赖、强一致流式「打包今日截图 ZIP」导出器（P0-07）：
+    /// - 预览确认固化 (CaptureId, Revision, Sha256) 清单；
+    /// - 导出在统一目录锁内重载最新状态逐项强一致核对，任一项发生重截/撤回/修订变化或不可用立即中止（严禁静默缩水！）；
+    /// - ValidateOutputPath 解析输出父目录最终规范路径，禁止落入源目录及同义别名目录之内；
+    /// - 全程流式 64 KiB 分块读取/校验/哈希/写入，限制内存占用，支持取消；
+    /// - 全部 IO、路径验证、建目录与原子发布均纳入统一 try/catch，绝不抛出未捕获异常；
+    /// - 独立流式读取校验器复核条目数、文件名、大小与 CRC32 后再原子发布（保旧包不丢）。
     /// </summary>
     public static class DailyZipExporter
     {
+        private const int StreamBufferSize = 65536;
         private static readonly uint[] CrcTable = BuildCrcTable();
+
+        /// <summary>测试故障注入点：在原子替换发布旧包之前触发异常，验证旧包完好无损。</summary>
+        internal static Action<string> PublishFaultInjector { get; set; }
 
         private sealed class ZipCentralEntry
         {
@@ -59,13 +80,6 @@ namespace InspectionWidget.Storage
             public uint Crc32;
             public uint Size;
             public uint LocalHeaderOffset;
-        }
-
-        private sealed class VerifiedSnapshotItem
-        {
-            public string EntryName;
-            public byte[] Bytes;
-            public uint Crc32;
         }
 
         public static bool ValidateOutputPath(string rootPath, string outputZipPath, out string error)
@@ -85,7 +99,55 @@ namespace InspectionWidget.Storage
             {
                 string rootFull = PlatformFileIdentityInspector.StripExtendedLengthPrefix(Path.GetFullPath(rootPath))
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string rootFinal;
+                string rootFinalErr;
+                if (PlatformFileIdentityInspector.TryResolveDirectoryFinalPath(rootFull, out rootFinal, out rootFinalErr)
+                    && !string.IsNullOrEmpty(rootFinal))
+                {
+                    rootFull = rootFinal.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                }
+
                 string outFull = PlatformFileIdentityInspector.StripExtendedLengthPrefix(Path.GetFullPath(outputZipPath));
+                if (!outFull.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "输出文件名必须以 .zip 结尾。";
+                    return false;
+                }
+
+                // 解析输出父目录的最终规范路径，阻断符号链接/联接点/同义别名写回源目录内
+                string outParent = Path.GetDirectoryName(outFull);
+                if (!string.IsNullOrWhiteSpace(outParent))
+                {
+                    string checkDir = outParent;
+                    while (!string.IsNullOrEmpty(checkDir) && !Directory.Exists(checkDir))
+                    {
+                        string next = Path.GetDirectoryName(checkDir);
+                        if (string.IsNullOrEmpty(next) || string.Equals(next, checkDir, StringComparison.Ordinal))
+                            break;
+                        checkDir = next;
+                    }
+                    if (!string.IsNullOrEmpty(checkDir) && Directory.Exists(checkDir))
+                    {
+                        string parentFinal;
+                        string parentErr;
+                        if (!PlatformFileIdentityInspector.TryResolveDirectoryFinalPath(checkDir, out parentFinal, out parentErr))
+                        {
+                            error = "无法验证输出目录最终规范路径：" + parentErr;
+                            return false;
+                        }
+                        string normParentFinal = parentFinal.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        StringComparison cmpP = Environment.OSVersion.Platform == PlatformID.Win32NT
+                            ? StringComparison.OrdinalIgnoreCase
+                            : StringComparison.Ordinal;
+                        if (string.Equals(normParentFinal, rootFull, cmpP)
+                            || normParentFinal.StartsWith(rootFull + Path.DirectorySeparatorChar, cmpP))
+                        {
+                            error = "输出 ZIP 目录（含符号链接/别名目标）位于截图源目录之内，请保存到其他目录。";
+                            return false;
+                        }
+                    }
+                }
+
                 StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
                     ? StringComparison.OrdinalIgnoreCase
                     : StringComparison.Ordinal;
@@ -93,11 +155,6 @@ namespace InspectionWidget.Storage
                     || outFull.StartsWith(rootFull + Path.DirectorySeparatorChar, cmp))
                 {
                     error = "输出 ZIP 路径不能位于截图源目录之内，请保存到其他目录。";
-                    return false;
-                }
-                if (!outFull.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                {
-                    error = "输出文件名必须以 .zip 结尾。";
                     return false;
                 }
                 return true;
@@ -117,73 +174,93 @@ namespace InspectionWidget.Storage
             string outputZipPath)
         {
             var preview = new DailyZipPreview { OutputZipPath = outputZipPath };
-            string pathErr;
-            if (!string.IsNullOrWhiteSpace(outputZipPath) && !ValidateOutputPath(rootPath, outputZipPath, out pathErr))
+            try
             {
-                preview.Error = pathErr;
-                preview.CanExport = false;
-                return preview;
-            }
-
-            if (string.IsNullOrWhiteSpace(rootPath))
-            {
-                preview.Error = "尚未设置截图根目录。";
-                preview.CanExport = false;
-                return preview;
-            }
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (records != null)
-            {
-                foreach (CaptureRecord rec in records)
+                string pathErr;
+                if (!string.IsNullOrWhiteSpace(outputZipPath) && !ValidateOutputPath(rootPath, outputZipPath, out pathErr))
                 {
-                    if (rec == null) continue;
-                    string label = rec.RelativePath ?? rec.DeviceName ?? "(未知)";
-                    string exclusionReason = ClassifyExclusion(rec, rootPath, verifier, date);
-                    if (exclusionReason != null)
+                    preview.Error = pathErr;
+                    preview.CanExport = false;
+                    return preview;
+                }
+
+                if (string.IsNullOrWhiteSpace(rootPath))
+                {
+                    preview.Error = "尚未设置截图根目录。";
+                    preview.CanExport = false;
+                    return preview;
+                }
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (records != null)
+                {
+                    foreach (CaptureRecord rec in records)
                     {
-                        preview.Excluded.Add(new DailyZipPreviewItem
+                        if (rec == null) continue;
+                        string label = rec.RelativePath ?? rec.DeviceName ?? "(未知)";
+                        string exclusionReason = ClassifyExclusion(rec, rootPath, verifier, date);
+                        if (exclusionReason != null)
                         {
-                            EntryName = label,
-                            DeviceName = rec.DeviceName,
-                            LengthBytes = rec.LengthBytes,
-                            Reason = exclusionReason
-                        });
-                        continue;
-                    }
-                    string norm = rec.RelativePath.Replace('\\', '/');
-                    if (!seen.Add(norm))
-                    {
-                        preview.Excluded.Add(new DailyZipPreviewItem
+                            preview.Excluded.Add(new DailyZipPreviewItem
+                            {
+                                EntryName = label,
+                                DeviceName = rec.DeviceName,
+                                LengthBytes = rec.LengthBytes,
+                                Reason = exclusionReason
+                            });
+                            continue;
+                        }
+                        string norm = rec.RelativePath.Replace('\\', '/');
+                        if (!seen.Add(norm))
+                        {
+                            preview.Excluded.Add(new DailyZipPreviewItem
+                            {
+                                EntryName = norm,
+                                DeviceName = rec.DeviceName,
+                                LengthBytes = rec.LengthBytes,
+                                Reason = "重复条目"
+                            });
+                            continue;
+                        }
+                        preview.Included.Add(new DailyZipPreviewItem
                         {
                             EntryName = norm,
                             DeviceName = rec.DeviceName,
                             LengthBytes = rec.LengthBytes,
-                            Reason = "重复条目"
+                            Reason = "已通过核验"
                         });
-                        continue;
+                        preview.Manifest.Add(new DailyZipManifestEntry
+                        {
+                            CaptureId = rec.CaptureId,
+                            Revision = rec.Revision,
+                            Sha256Hex = rec.Sha256Hex,
+                            EntryName = norm,
+                            DeviceId = rec.DeviceId,
+                            DeviceName = rec.DeviceName,
+                            LengthBytes = rec.LengthBytes
+                        });
                     }
-                    preview.Included.Add(new DailyZipPreviewItem
-                    {
-                        EntryName = norm,
-                        DeviceName = rec.DeviceName,
-                        LengthBytes = rec.LengthBytes,
-                        Reason = "已通过核验"
-                    });
                 }
-            }
 
-            if (preview.Included.Count == 0)
-            {
-                preview.CanExport = false;
-                preview.Error = "今日暂无通过核验的截图可打包（已排除撤回区、暂存、已替换与外来文件）。";
+                if (preview.Included.Count == 0)
+                {
+                    preview.CanExport = false;
+                    preview.Error = "今日暂无通过核验的截图可打包（已排除撤回区、暂存、已替换与外来文件）。";
+                    return preview;
+                }
+
+                preview.CanExport = string.IsNullOrEmpty(preview.Error);
                 return preview;
             }
-
-            preview.CanExport = string.IsNullOrEmpty(preview.Error);
-            return preview;
+            catch (Exception ex)
+            {
+                preview.CanExport = false;
+                preview.Error = "生成打包预览失败：" + ex.Message;
+                return preview;
+            }
         }
 
+        /// <summary>兼容旧签名：直接按当前记录集合固化清单并执行强一致导出。</summary>
         public static DailyZipExportResult ExportVerifiedManifest(
             string rootPath,
             IEnumerable<CaptureRecord> records,
@@ -191,141 +268,343 @@ namespace InspectionWidget.Storage
             DateTime date,
             string outputZipPath)
         {
-            var result = new DailyZipExportResult { OutputZipPath = outputZipPath };
-            string pathErr;
-            if (!ValidateOutputPath(rootPath, outputZipPath, out pathErr))
+            var manifest = new List<DailyZipManifestEntry>();
+            var liveList = new List<CaptureRecord>();
+            int preSkipped = 0;
+            if (records != null)
             {
-                result.Error = pathErr;
-                return result;
-            }
-            if (verifier == null)
-            {
-                result.Error = "缺少受保护归属验证器，已拒绝导出。";
-                return result;
-            }
-
-            CaptureDirectoryLock dirLock;
-            string lockErr;
-            if (!CaptureDirectoryLock.TryAcquire(rootPath, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr))
-            {
-                result.Error = lockErr;
-                return result;
-            }
-
-            using (dirLock)
-            {
-                // 单次读取受保护快照：每张图只打开句柄一次，同一份字节算 SHA-256、CRC32 并写 ZIP
-                var snapshot = new List<VerifiedSnapshotItem>();
-                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                if (records != null)
+                foreach (CaptureRecord rec in records)
                 {
-                    foreach (CaptureRecord rec in records)
+                    if (rec == null) continue;
+                    liveList.Add(rec.Clone());
+                    if (rec.Status == CaptureRecordStatus.Active
+                        && !rec.IsStaged
+                        && rec.Ownership == CaptureOwnershipKind.Owned
+                        && IsAllowedExportRelativePath(rec.RelativePath))
                     {
-                        if (rec == null) continue;
-                        if (rec.Status != CaptureRecordStatus.Active || rec.IsStaged || rec.Ownership != CaptureOwnershipKind.Owned)
+                        manifest.Add(new DailyZipManifestEntry
                         {
-                            result.SkippedCount++;
-                            continue;
-                        }
-                        if (!IsAllowedExportRelativePath(rec.RelativePath))
-                        {
-                            result.SkippedCount++;
-                            continue;
-                        }
-
-                        byte[] verifiedBytes;
-                        FileHandleIdentity identity;
-                        string reason;
-                        CaptureOwnershipKind kind = verifier.VerifyAndReadOwnedFile(
-                            rec.CaptureId, rootPath, rec.DeviceId, date, rec.RelativePath,
-                            true, true, out verifiedBytes, out identity, out reason);
-                        if (kind != CaptureOwnershipKind.Owned || verifiedBytes == null)
-                        {
-                            result.SkippedCount++;
-                            continue;
-                        }
-
-                        string entryName = rec.RelativePath.Replace('\\', '/');
-                        if (!seenNames.Add(entryName))
-                        {
-                            result.SkippedCount++;
-                            continue;
-                        }
-
-                        snapshot.Add(new VerifiedSnapshotItem
-                        {
-                            EntryName = entryName,
-                            Bytes = verifiedBytes,
-                            Crc32 = ComputeCrc32(verifiedBytes)
+                            CaptureId = rec.CaptureId,
+                            Revision = rec.Revision,
+                            Sha256Hex = rec.Sha256Hex,
+                            EntryName = rec.RelativePath.Replace('\\', '/'),
+                            DeviceId = rec.DeviceId,
+                            DeviceName = rec.DeviceName,
+                            LengthBytes = rec.LengthBytes
                         });
                     }
+                    else
+                    {
+                        preSkipped++;
+                    }
                 }
+            }
+            DailyZipExportResult res = ExportVerifiedManifest(
+                rootPath,
+                manifest,
+                delegate { return liveList; },
+                verifier,
+                null,
+                date,
+                outputZipPath,
+                CancellationToken.None);
+            res.SkippedCount += preSkipped;
+            return res;
+        }
 
-                if (snapshot.Count == 0)
+        /// <summary>强一致流式 ZIP 导出：按预览固化的 (CaptureId, Revision, Sha256) 清单逐项核对，任何差异即中止。</summary>
+        public static DailyZipExportResult ExportVerifiedManifest(
+            string rootPath,
+            IReadOnlyList<DailyZipManifestEntry> expectedManifest,
+            Func<List<CaptureRecord>> reloadLatestRecords,
+            OwnedFileVerifier verifier,
+            CaptureTransactionStore txStore,
+            DateTime date,
+            string outputZipPath,
+            CancellationToken cancellationToken)
+        {
+            var result = new DailyZipExportResult { OutputZipPath = outputZipPath };
+            string tmpZip = null;
+            string bakZip = null;
+            try
+            {
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    result.Error = "今日暂无通过核验的截图可打包（已排除撤回区、暂存与外来文件）。";
+                    result.Cancelled = true;
+                    result.Error = "已取消打包。";
                     return result;
                 }
 
-                string fullOut = Path.GetFullPath(outputZipPath);
-                string outDir = Path.GetDirectoryName(fullOut);
-                if (!string.IsNullOrEmpty(outDir))
-                    Directory.CreateDirectory(outDir);
-                string tmpDir = string.IsNullOrEmpty(outDir) ? "." : outDir;
-                string tmpZip = Path.Combine(tmpDir, ".iw-zip-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".tmp");
-                string bakZip = Path.Combine(tmpDir, ".iw-zip-bak-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".tmp");
-
-                try
+                string pathErr;
+                if (!ValidateOutputPath(rootPath, outputZipPath, out pathErr))
                 {
-                    var expectedEntries = new List<ZipEntrySummary>(snapshot.Count);
-                    using (var fs = new FileStream(tmpZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    using (var bw = new BinaryWriter(fs, Encoding.UTF8))
-                    {
-                        var central = new List<ZipCentralEntry>(snapshot.Count);
-                        for (int i = 0; i < snapshot.Count; i++)
-                        {
-                            VerifiedSnapshotItem item = snapshot[i];
-                            byte[] nameBytes = Encoding.UTF8.GetBytes(item.EntryName);
-                            uint size = checked((uint)item.Bytes.LongLength);
-                            uint localOffset = checked((uint)fs.Position);
+                    result.Error = pathErr;
+                    return result;
+                }
+                if (verifier == null)
+                {
+                    result.Error = "缺少受保护归属验证器，已拒绝导出。";
+                    return result;
+                }
+                if (expectedManifest == null || expectedManifest.Count == 0)
+                {
+                    result.Error = "预览清单为空，暂无通过核验的截图可打包。";
+                    return result;
+                }
 
-                            // Local file header (PK\x03\x04)
+                CaptureDirectoryLock dirLock;
+                string lockErr;
+                string metaDir = txStore != null ? Path.GetDirectoryName(txStore.JournalPath) : null;
+                bool lockOk = !string.IsNullOrEmpty(metaDir)
+                    ? CaptureDirectoryLock.TryAcquirePair(rootPath, metaDir, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr)
+                    : CaptureDirectoryLock.TryAcquire(rootPath, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr);
+                if (!lockOk)
+                {
+                    result.Error = lockErr;
+                    return result;
+                }
+
+                using (dirLock)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        result.Cancelled = true;
+                        result.Error = "已取消打包。";
+                        return result;
+                    }
+
+                    // 锁内重载最新状态，逐项核对预览清单（绝不允许静默少打！）
+                    List<CaptureRecord> latestRecords = reloadLatestRecords != null ? reloadLatestRecords() : null;
+                    if (latestRecords == null)
+                    {
+                        result.ManifestStale = true;
+                        result.Error = "无法读取最新巡检记录，已中止导出，请重试预览。";
+                        return result;
+                    }
+
+                    var liveById = new Dictionary<string, CaptureRecord>(StringComparer.Ordinal);
+                    for (int i = 0; i < latestRecords.Count; i++)
+                    {
+                        CaptureRecord r = latestRecords[i];
+                        if (r != null && !string.IsNullOrEmpty(r.CaptureId))
+                            liveById[r.CaptureId] = r;
+                    }
+
+                    var verifiedRecords = new List<CaptureRecord>(expectedManifest.Count);
+                    var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    for (int i = 0; i < expectedManifest.Count; i++)
+                    {
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            result.Cancelled = true;
+                            result.Error = "已取消打包。";
+                            return result;
+                        }
+                        DailyZipManifestEntry item = expectedManifest[i];
+                        if (item == null || string.IsNullOrWhiteSpace(item.CaptureId))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "预览清单条目无效，请重新预览后再导出。";
+                            return result;
+                        }
+
+                        CaptureRecord live;
+                        if (!liveById.TryGetValue(item.CaptureId, out live))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + item.EntryName + "」已被重截、撤回或移除，请重新预览后再打包。";
+                            return result;
+                        }
+                        if (live.Status != CaptureRecordStatus.Active || live.IsStaged || live.Ownership != CaptureOwnershipKind.Owned)
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + item.EntryName + "」状态已变更（" + live.Status + "），请重新预览后再打包。";
+                            return result;
+                        }
+                        if (live.Revision != item.Revision)
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + item.EntryName + "」修订号已变更（" + item.Revision + " → " + live.Revision + "），请重新预览后再打包。";
+                            return result;
+                        }
+                        if (!string.IsNullOrEmpty(item.Sha256Hex)
+                            && !string.Equals(live.Sha256Hex, item.Sha256Hex, StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + item.EntryName + "」内容摘要已变更，请重新预览后再打包。";
+                            return result;
+                        }
+                        if (txStore != null)
+                        {
+                            string freezeErr;
+                            if (txStore.IsFrozenFor(rootPath, live.RelativePath, live.CaptureId, out freezeErr))
+                            {
+                                result.ManifestStale = true;
+                                result.Error = "截图「" + item.EntryName + "」存在未解决的冻结事务"
+                                    + (string.IsNullOrEmpty(freezeErr) ? string.Empty : "（" + freezeErr + "）")
+                                    + "，已中止导出。";
+                                return result;
+                            }
+                        }
+                        if (!IsAllowedExportRelativePath(live.RelativePath))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + item.EntryName + "」路径不在允许导出范围内，已中止导出。";
+                            return result;
+                        }
+                        string entryName = live.RelativePath.Replace('\\', '/');
+                        if (!seenNames.Add(entryName))
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "预览清单存在重复条目「" + entryName + "」，已中止导出。";
+                            return result;
+                        }
+
+                        // 核验归属与有效 PNG（不把全部图片同时缓存在内存）
+                        string verifyReason;
+                        byte[] ignoredBytes;
+                        FileHandleIdentity identity;
+                        CaptureOwnershipKind kind = verifier.VerifyAndReadOwnedFile(
+                            live.CaptureId, rootPath, live.DeviceId, date, live.RelativePath,
+                            false, true, out ignoredBytes, out identity, out verifyReason);
+                        if (kind != CaptureOwnershipKind.Owned)
+                        {
+                            result.ManifestStale = true;
+                            result.Error = "截图「" + entryName + "」导出前复核失败（" + (verifyReason ?? kind.ToString()) + "），已中止打包（请重新预览）。";
+                            return result;
+                        }
+                        verifiedRecords.Add(live);
+                    }
+
+                    string fullOut = Path.GetFullPath(outputZipPath);
+                    string outDir = Path.GetDirectoryName(fullOut);
+                    if (!string.IsNullOrEmpty(outDir))
+                        Directory.CreateDirectory(outDir);
+                    string tmpDir = string.IsNullOrEmpty(outDir) ? "." : outDir;
+                    tmpZip = Path.Combine(tmpDir, ".iw-zip-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".tmp");
+                    bakZip = Path.Combine(tmpDir, ".iw-zip-bak-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".tmp");
+
+                    var expectedEntries = new List<ZipEntrySummary>(verifiedRecords.Count);
+                    var buffer = new byte[StreamBufferSize];
+
+                    // 流式写入临时 ZIP（每张图按 64 KiB 分块读取并同步算 CRC32 与 SHA-256）
+                    using (var outFs = new FileStream(tmpZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var bw = new BinaryWriter(outFs, Encoding.UTF8))
+                    {
+                        var central = new List<ZipCentralEntry>(verifiedRecords.Count);
+                        for (int i = 0; i < verifiedRecords.Count; i++)
+                        {
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                result.Cancelled = true;
+                                result.Error = "已取消打包。";
+                                TryDeleteQuietly(tmpZip);
+                                return result;
+                            }
+
+                            CaptureRecord rec = verifiedRecords[i];
+                            string entryName = rec.RelativePath.Replace('\\', '/');
+                            byte[] nameBytes = Encoding.UTF8.GetBytes(entryName);
+                            string srcFull;
+                            string srcPathErr;
+                            if (!OwnedFileVerifier.TryResolveSafePath(rootPath, rec.RelativePath, verifier.Inspector, out srcFull, out srcPathErr))
+                            {
+                                result.ManifestStale = true;
+                                result.Error = "导出时路径校验失败：「" + entryName + "」" + srcPathErr;
+                                TryDeleteQuietly(tmpZip);
+                                return result;
+                            }
+
+                            uint localOffset = checked((uint)outFs.Position);
+                            // 先占位写入本地文件头（写完载荷后再回填真实 CRC32/Size）
                             bw.Write((uint)0x04034b50);
                             bw.Write((ushort)20);
                             bw.Write((ushort)0x0800);  // UTF-8 filename flag
                             bw.Write((ushort)0);       // STORE
                             bw.Write((ushort)0);
                             bw.Write((ushort)0x5421);
-                            bw.Write(item.Crc32);
-                            bw.Write(size);
-                            bw.Write(size);
+                            long crcPos = outFs.Position;
+                            bw.Write((uint)0);         // crc32 placeholder
+                            bw.Write((uint)0);         // comp size placeholder
+                            bw.Write((uint)0);         // uncomp size placeholder
                             bw.Write((ushort)nameBytes.Length);
                             bw.Write((ushort)0);
                             bw.Write(nameBytes);
-                            fs.Write(item.Bytes, 0, item.Bytes.Length);
+
+                            uint crc = 0xffffffffu;
+                            long written = 0;
+                            string streamSha;
+                            using (var shaAlg = System.Security.Cryptography.SHA256.Create())
+                            using (var srcFs = new FileStream(srcFull, FileMode.Open, FileAccess.Read, FileShare.Read))
+                            {
+                                FileHandleIdentity streamId;
+                                string idErr;
+                                if (!verifier.Inspector.TryInspectOpenStream(srcFs, srcFull, out streamId, out idErr))
+                                {
+                                    result.ManifestStale = true;
+                                    result.Error = "流式读取「" + entryName + "」身份校验失败：" + idErr;
+                                    TryDeleteQuietly(tmpZip);
+                                    return result;
+                                }
+                                int read;
+                                while ((read = srcFs.Read(buffer, 0, buffer.Length)) > 0)
+                                {
+                                    if (cancellationToken.IsCancellationRequested)
+                                    {
+                                        result.Cancelled = true;
+                                        result.Error = "已取消打包。";
+                                        TryDeleteQuietly(tmpZip);
+                                        return result;
+                                    }
+                                    outFs.Write(buffer, 0, read);
+                                    shaAlg.TransformBlock(buffer, 0, read, buffer, 0);
+                                    crc = UpdateCrc32(crc, buffer, 0, read);
+                                    written += read;
+                                }
+                                shaAlg.TransformFinalBlock(new byte[0], 0, 0);
+                                streamSha = BytesToHex(shaAlg.Hash);
+                            }
+                            crc ^= 0xffffffffu;
+                            uint size = checked((uint)written);
+
+                            // 二次确认流式读取的 EXACT 字节与预期清单完全一致（消除检查与写入间隙竞态）
+                            if (!string.IsNullOrEmpty(rec.Sha256Hex)
+                                && !string.Equals(streamSha, rec.Sha256Hex, StringComparison.OrdinalIgnoreCase))
+                            {
+                                result.ManifestStale = true;
+                                result.Error = "截图「" + entryName + "」在打包读取期间发生变化，已中止导出，请重新预览。";
+                                TryDeleteQuietly(tmpZip);
+                                return result;
+                            }
+
+                            long afterPayload = outFs.Position;
+                            outFs.Position = crcPos;
+                            bw.Write(crc);
+                            bw.Write(size);
+                            bw.Write(size);
+                            outFs.Position = afterPayload;
 
                             central.Add(new ZipCentralEntry
                             {
-                                EntryName = item.EntryName,
+                                EntryName = entryName,
                                 NameBytes = nameBytes,
-                                Crc32 = item.Crc32,
+                                Crc32 = crc,
                                 Size = size,
                                 LocalHeaderOffset = localOffset
                             });
                             expectedEntries.Add(new ZipEntrySummary
                             {
-                                EntryName = item.EntryName,
+                                EntryName = entryName,
                                 SizeBytes = size,
-                                Crc32 = item.Crc32
+                                Crc32 = crc
                             });
                         }
 
-                        uint cdStart = checked((uint)fs.Position);
+                        uint cdStart = checked((uint)outFs.Position);
                         for (int i = 0; i < central.Count; i++)
                         {
                             ZipCentralEntry c = central[i];
-                            // Central directory file header (PK\x01\x02)
                             bw.Write((uint)0x02014b50);
                             bw.Write((ushort)20);
                             bw.Write((ushort)20);
@@ -345,9 +624,8 @@ namespace InspectionWidget.Storage
                             bw.Write(c.LocalHeaderOffset);
                             bw.Write(c.NameBytes);
                         }
-                        uint cdSize = checked((uint)fs.Position - cdStart);
+                        uint cdSize = checked((uint)outFs.Position - cdStart);
 
-                        // End of central directory (PK\x05\x06)
                         bw.Write((uint)0x06054b50);
                         bw.Write((ushort)0);
                         bw.Write((ushort)0);
@@ -357,10 +635,10 @@ namespace InspectionWidget.Storage
                         bw.Write(cdStart);
                         bw.Write((ushort)0);
                         bw.Flush();
-                        fs.Flush(true);
+                        outFs.Flush(true);
                     }
 
-                    // 独立读取器校验临时 ZIP 的全部条目与 CRC32，通过后才原子替换发布
+                    // 独立流式读取器复核全部条目与 CRC32，通过后才原子替换发布
                     List<ZipEntrySummary> actualEntries;
                     string verifyErr;
                     if (!VerifyZipArchive(tmpZip, out actualEntries, out verifyErr))
@@ -392,16 +670,23 @@ namespace InspectionWidget.Storage
 
                     result.Success = true;
                     result.OutputZipPath = fullOut;
-                    result.IncludedFileCount = snapshot.Count;
+                    result.IncludedFileCount = verifiedRecords.Count;
                     result.ZipSizeBytes = new FileInfo(fullOut).Length;
                     return result;
                 }
-                catch (Exception ex)
-                {
-                    TryDeleteQuietly(tmpZip);
-                    result.Error = "打包失败：" + ex.Message;
-                    return result;
-                }
+            }
+            catch (OperationCanceledException)
+            {
+                TryDeleteQuietly(tmpZip);
+                result.Cancelled = true;
+                result.Error = "已取消打包。";
+                return result;
+            }
+            catch (Exception ex)
+            {
+                TryDeleteQuietly(tmpZip);
+                result.Error = "打包失败：" + ex.Message;
+                return result;
             }
         }
 
@@ -519,13 +804,23 @@ namespace InspectionWidget.Storage
                             error = "条目「" + name + "」本地头与中央目录不一致。";
                             return false;
                         }
-                        byte[] payload = br.ReadBytes(checked((int)localComp));
-                        if ((uint)payload.Length != localComp)
+                        // 流式核对载荷 CRC32（64 KiB 缓冲，限制内存）
+                        uint actualCrc = 0xffffffffu;
+                        uint remaining = localComp;
+                        var buf = new byte[StreamBufferSize];
+                        while (remaining > 0)
                         {
-                            error = "条目「" + name + "」载荷截断。";
-                            return false;
+                            int toRead = (int)Math.Min((uint)buf.Length, remaining);
+                            int read = fs.Read(buf, 0, toRead);
+                            if (read <= 0)
+                            {
+                                error = "条目「" + name + "」载荷截断。";
+                                return false;
+                            }
+                            actualCrc = UpdateCrc32(actualCrc, buf, 0, read);
+                            remaining -= (uint)read;
                         }
-                        uint actualCrc = ComputeCrc32(payload);
+                        actualCrc ^= 0xffffffffu;
                         if (actualCrc != crc)
                         {
                             error = "条目「" + name + "」CRC32 校验失败。";
@@ -578,6 +873,9 @@ namespace InspectionWidget.Storage
 
         private static void PublishAtomically(string tmpZip, string targetZip, string backupZip)
         {
+            Action<string> hook = PublishFaultInjector;
+            if (hook != null)
+                hook("before-publish");
             if (!File.Exists(targetZip))
             {
                 File.Move(tmpZip, targetZip);
@@ -594,6 +892,8 @@ namespace InspectionWidget.Storage
             File.Move(targetZip, backupZip);
             try
             {
+                if (hook != null)
+                    hook("after-backup-before-move");
                 File.Move(tmpZip, targetZip);
                 TryDeleteQuietly(backupZip);
             }
@@ -626,13 +926,25 @@ namespace InspectionWidget.Storage
 
         public static uint ComputeCrc32(byte[] bytes)
         {
-            uint crc = 0xffffffffu;
-            if (bytes != null)
-            {
-                for (int i = 0; i < bytes.Length; i++)
-                    crc = (crc >> 8) ^ CrcTable[(crc ^ bytes[i]) & 0xffu];
-            }
-            return crc ^ 0xffffffffu;
+            if (bytes == null || bytes.Length == 0)
+                return 0u;
+            return UpdateCrc32(0xffffffffu, bytes, 0, bytes.Length) ^ 0xffffffffu;
+        }
+
+        private static uint UpdateCrc32(uint crc, byte[] buffer, int offset, int count)
+        {
+            for (int i = 0; i < count; i++)
+                crc = (crc >> 8) ^ CrcTable[(crc ^ buffer[offset + i]) & 0xffu];
+            return crc;
+        }
+
+        private static string BytesToHex(byte[] bytes)
+        {
+            if (bytes == null) return string.Empty;
+            var sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+                sb.Append(bytes[i].ToString("x2"));
+            return sb.ToString();
         }
 
         private static uint[] BuildCrcTable()

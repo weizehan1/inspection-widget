@@ -27,6 +27,9 @@ namespace InspectionWidget.Planning
         private bool _pendingRolloverUiRefresh;
         private CaptureCoordinator _coordinator;
 
+        /// <summary>当重置本轮、跨日换轮、重载或替换设备清单时触发，供主窗体立即失效回看条、Ctrl+Z 目标与敏感缩略图缓存。</summary>
+        public event Action StateInvalidated;
+
         public string MigrationWarning
         {
             get { return _migrationWarning; }
@@ -50,16 +53,53 @@ namespace InspectionWidget.Planning
                 _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
                 if (_progressStore != null)
                 {
-                    _coordinator.ExternalStateLoader = delegate
+                    _coordinator.StrictExternalStateLoader = delegate(out InspectionProgressSnapshot snap, out string err)
                     {
-                        InspectionProgressSnapshot snap;
-                        string err;
-                        if (_progressStore.TryLoad(out snap, out err))
-                            return snap;
-                        return null;
+                        return _progressStore.TryLoad(out snap, out err);
                     };
+                    _coordinator.ExternalStateLoader = null;
                 }
+                _coordinator.PreflightProgressSizeCheck = delegate(CaptureRecord candidate)
+                {
+                    return PreflightSnapshotSizeWithRecord(candidate);
+                };
             }
+        }
+
+        public bool TryReloadLatestRecords(out List<CaptureRecord> records, out string error)
+        {
+            records = null;
+            error = null;
+            if (_progressStore == null)
+            {
+                records = _coordinator != null ? _coordinator.ExportRecords() : new List<CaptureRecord>(_plan.CaptureRecords);
+                return true;
+            }
+            InspectionProgressSnapshot snap;
+            if (!_progressStore.TryLoad(out snap, out error))
+                return false;
+            if (snap == null)
+            {
+                records = new List<CaptureRecord>();
+                return true;
+            }
+            records = snap.CaptureRecords != null ? new List<CaptureRecord>(snap.CaptureRecords) : new List<CaptureRecord>();
+            return true;
+        }
+
+        public string PreflightSnapshotSizeWithRecord(CaptureRecord candidate)
+        {
+            if (candidate == null) return null;
+            InspectionProgressSnapshot snap = _plan.CreateSnapshot();
+            if (snap.CaptureRecords == null)
+                snap.CaptureRecords = new List<CaptureRecord>();
+            snap.CaptureRecords.Add(candidate.Clone());
+            snap.Revision = Math.Max(snap.Revision, candidate.Revision);
+            byte[] ignoredBytes;
+            string err;
+            if (!InspectionProgressStore.TryPreflightSerialize(snap, out ignoredBytes, out err))
+                return err;
+            return null;
         }
 
         public bool PersistCoordinatorState(string lastOperationId, out string error)
@@ -69,6 +109,70 @@ namespace InspectionWidget.Planning
                 _plan.SyncCaptureRecords(_coordinator.ExportRecords(), _coordinator.Revision, lastOperationId);
             SaveProgress(out error);
             return string.IsNullOrEmpty(error);
+        }
+
+        /// <summary>在调用方已持目录锁的情况下保存已构造的独立快照（避免跨文件锁重入与后台线程改共享 Plan）。</summary>
+        public bool SavePreparedSnapshotLocked(InspectionProgressSnapshot snapshot, out string error)
+        {
+            error = null;
+            if (IsProgressProtected)
+            {
+                error = _progressProtectError;
+                return false;
+            }
+            if (_progressStore == null)
+                return true;
+            if (_progressStore.TrySave(snapshot, out error))
+            {
+                _progressSaveError = null;
+                return true;
+            }
+            _progressSaveError = error ?? "写入巡检进度失败。";
+            error = _progressSaveError;
+            return false;
+        }
+
+        /// <summary>在调用方已持目录锁的情况下保存进度快照（避免重入死锁）。</summary>
+        public bool PersistCoordinatorStateLocked(List<CaptureRecord> candidateRecords, int candidateRevision, string lastOperationId, out string error)
+        {
+            error = null;
+            if (IsProgressProtected)
+            {
+                error = _progressProtectError;
+                return false;
+            }
+            if (_progressStore == null)
+                return true;
+            InspectionProgressSnapshot snap = _plan.CreateSnapshot();
+            snap.CaptureRecords = new List<CaptureRecord>();
+            var latest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (candidateRecords != null)
+            {
+                for (int i = 0; i < candidateRecords.Count; i++)
+                {
+                    CaptureRecord r = candidateRecords[i];
+                    if (r == null) continue;
+                    snap.CaptureRecords.Add(r.Clone());
+                    if ((r.Status == CaptureRecordStatus.Active || r.Status == CaptureRecordStatus.Staged)
+                        && !string.IsNullOrWhiteSpace(r.DeviceId))
+                    {
+                        latest[r.DeviceId] = r.CaptureId;
+                    }
+                }
+            }
+            snap.LatestCaptureByDevice = latest;
+            snap.Revision = Math.Max(snap.Revision, candidateRevision);
+            if (!string.IsNullOrWhiteSpace(lastOperationId))
+                snap.LastOperationId = lastOperationId;
+
+            if (_progressStore.TrySave(snap, out error))
+            {
+                _progressSaveError = null;
+                return true;
+            }
+            _progressSaveError = error ?? "写入巡检进度失败。";
+            error = _progressSaveError;
+            return false;
         }
 
         public InspectionSessionController(
@@ -93,10 +197,13 @@ namespace InspectionWidget.Planning
             _progressStore = progressStore;
             _folderNavigator = folderNavigator ?? new InspectionFolderNavigator();
             _config = config ?? AppConfig.CreateDefault();
+            if (_config != null) _config.EnsureStableIds();
             _plan = new InspectionPlan(clock, _config.Devices);
+            if (_config != null) _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
 
             string initialError;
             LoadProgressFromStore(false, out initialError);
+            if (_config != null) _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
         }
 
         public bool IsProgressProtected
@@ -160,8 +267,10 @@ namespace InspectionWidget.Planning
             _showVisitedOverride = false;
             _plan.ResetRound();
             _plan.ReconcileDevices(_config != null ? _config.Devices : null);
+            if (_config != null) _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
+            SyncCoordinatorAndNotifyInvalidated();
             _pendingRolloverUiRefresh = true;
-            SaveProgress(out error);
+            SaveProgress(out error, true);
             return string.IsNullOrEmpty(error);
         }
 
@@ -275,26 +384,47 @@ namespace InspectionWidget.Planning
         public bool UnmarkDevice(string device, out string progressSaveError)
         {
             progressSaveError = null;
+            if (IsProgressProtected)
+            {
+                progressSaveError = _progressProtectError;
+                return false;
+            }
             bool rolled;
             EnsureCurrentDayResetIfRolled(out rolled);
-            bool wasVisited = _plan.IsVisited(device);
-            _plan.Unmark(device);
-            if (wasVisited && !_plan.IsVisited(device))
+            bool didUnmark = false;
+            bool ok = ExecuteLockedProgressMutation(delegate(out string err)
             {
-                SaveProgress(out progressSaveError);
-                return true;
-            }
-            return false;
+                err = null;
+                bool wasVisited = _plan.IsVisited(device);
+                _plan.Unmark(device);
+                if (wasVisited && !_plan.IsVisited(device))
+                {
+                    didUnmark = true;
+                    return true;
+                }
+                return false;
+            }, out progressSaveError);
+            return ok && didUnmark;
         }
 
         public void ResetRound(out string progressSaveError)
         {
             progressSaveError = null;
+            if (IsProgressProtected)
+            {
+                progressSaveError = _progressProtectError;
+                return;
+            }
             bool rolled;
             EnsureCurrentDayResetIfRolled(out rolled);
-            _plan.ResetRound();
-            _showVisitedOverride = false;
-            SaveProgress(out progressSaveError);
+            ExecuteLockedProgressMutation(delegate(out string err)
+            {
+                err = null;
+                _plan.ResetRound();
+                _showVisitedOverride = false;
+                SyncCoordinatorAndNotifyInvalidated();
+                return true;
+            }, out progressSaveError);
         }
 
         public void ApplySavedConfig(
@@ -305,17 +435,20 @@ namespace InspectionWidget.Planning
         {
             progressSaveError = null;
             _config = savedConfig ?? AppConfig.CreateDefault();
+            _config.EnsureStableIds();
             bool rolled;
             EnsureCurrentDayResetIfRolled(out rolled);
             if (importReplacedDevices)
             {
                 _plan.ReplaceDevices(_config.Devices);
                 _showVisitedOverride = false;
+                SyncCoordinatorAndNotifyInvalidated();
             }
             else
             {
                 _plan.ReconcileWithRenames(_config.Devices, renames);
             }
+            _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
             if (!HideVisitedDevices)
                 _showVisitedOverride = false;
             SaveProgress(out progressSaveError);
@@ -325,9 +458,13 @@ namespace InspectionWidget.Planning
         {
             progressSaveError = null;
             _config = nextConfig ?? AppConfig.CreateDefault();
+            _config.EnsureStableIds();
             bool rolled;
             EnsureCurrentDayResetIfRolled(out rolled);
             _plan.ReconcileDevices(_config.Devices);
+            _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
+            if (_coordinator != null)
+                _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
             if (!HideVisitedDevices)
                 _showVisitedOverride = false;
             SaveProgress(out progressSaveError);
@@ -342,6 +479,7 @@ namespace InspectionWidget.Planning
             {
                 _showVisitedOverride = false;
                 _pendingRolloverUiRefresh = true;
+                SyncCoordinatorAndNotifyInvalidated();
             }
             return dayRolled;
         }
@@ -388,7 +526,8 @@ namespace InspectionWidget.Planning
                 _config != null ? _config.RootPath : null,
                 _config != null ? _config.FolderNamePattern : null,
                 _plan.Date,
-                _plan.SavedPaths);
+                _plan.SavedPaths,
+                _plan.LegacyExternalPaths);
         }
 
         private bool LoadProgressFromStore(bool isRetry, out string error)
@@ -518,7 +657,121 @@ namespace InspectionWidget.Planning
             public DateTime Now { get { return _now; } }
         }
 
-        private void SaveProgress(out string error)
+        private delegate bool LockedMutationDelegate(out string error);
+
+        private void SyncCoordinatorAndNotifyInvalidated()
+        {
+            if (_coordinator != null)
+                _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
+            Action handler = StateInvalidated;
+            if (handler != null)
+                handler();
+        }
+
+        /// <summary>
+        /// P0-04 统一加锁 + 锁内复读磁盘 + 修订/轮次/日期并发控制：
+        /// 严格区分「首次不存在」与「损坏/读取失败」，旧会话绝不允许覆盖新会话已完成的设备！
+        /// </summary>
+        private bool ExecuteLockedProgressMutation(LockedMutationDelegate mutate, out string error)
+        {
+            error = null;
+            if (IsProgressProtected)
+            {
+                error = _progressProtectError;
+                return false;
+            }
+            if (_progressStore == null)
+            {
+                string mErr;
+                mutate(out mErr);
+                error = mErr;
+                return string.IsNullOrEmpty(error);
+            }
+
+            string rootPath = _config != null ? _config.RootPath : null;
+            string metaDir = System.IO.Path.GetDirectoryName(_progressStore.Path);
+            string lockScopeRoot = string.IsNullOrWhiteSpace(rootPath) ? metaDir : rootPath;
+
+            CaptureDirectoryLock dirLock;
+            string lockErr;
+            if (!CaptureDirectoryLock.TryAcquirePair(lockScopeRoot, metaDir, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr))
+            {
+                _progressSaveError = lockErr;
+                error = lockErr;
+                return false;
+            }
+
+            using (dirLock)
+            {
+                // 锁内复读磁盘快照（严格区分不存在与损坏）
+                InspectionProgressSnapshot diskSnap;
+                string loadErr;
+                if (!_progressStore.TryLoad(out diskSnap, out loadErr))
+                {
+                    _progressProtectError = loadErr ?? "巡检进度读取失败，已拒绝写入以保护原文件。";
+                    error = _progressProtectError;
+                    return false;
+                }
+
+                if (diskSnap != null)
+                {
+                    if (diskSnap.Date.Date != _plan.Date.Date)
+                    {
+                        error = "巡检日期已在其他会话切换，请刷新后再操作。";
+                        _progressSaveError = error;
+                        return false;
+                    }
+                    // 若磁盘修订高于内存（另一会话已写入新进度）
+                    if (diskSnap.Revision > _plan.Revision)
+                    {
+                        // 仅允许同一轮次无损重载合并；若另一会话已重置换轮则明确冲突拒写
+                        if (!string.IsNullOrWhiteSpace(_plan.RoundId)
+                            && !string.IsNullOrWhiteSpace(diskSnap.RoundId)
+                            && !string.Equals(diskSnap.RoundId, _plan.RoundId, StringComparison.Ordinal))
+                        {
+                            error = "巡检轮次已在其他会话重置或切换，请刷新后再操作。";
+                            _progressSaveError = error;
+                            return false;
+                        }
+                        ProgressRestoreStatus status;
+                        string rErr;
+                        if (!_plan.RestoreWithStatus(diskSnap, out status, out rErr))
+                        {
+                            _progressProtectError = rErr ?? "最新巡检进度校验失败，已拒绝覆盖。";
+                            error = _progressProtectError;
+                            return false;
+                        }
+                        _plan.ReconcileDevices(_config != null ? _config.Devices : null);
+                        if (_config != null) _plan.SyncDeviceIdsFromBindings(_config.DeviceBindings);
+                        if (_coordinator != null)
+                            _coordinator.LoadRecords(_plan.CaptureRecords, _plan.Revision);
+                    }
+                }
+
+                string mutErr;
+                bool shouldSave = mutate(out mutErr);
+                if (!string.IsNullOrEmpty(mutErr))
+                {
+                    error = mutErr;
+                    _progressSaveError = error;
+                    return false;
+                }
+                if (!shouldSave)
+                    return true;
+
+                InspectionProgressSnapshot nextSnap = _plan.CreateSnapshot();
+                if (_progressStore.TrySave(nextSnap, out error))
+                {
+                    _progressSaveError = null;
+                    return true;
+                }
+                _progressSaveError = error ?? "写入巡检进度失败。";
+                error = _progressSaveError;
+                return false;
+            }
+        }
+
+        private void SaveProgress(out string error, bool allowOverwriteAfterBackup = false)
         {
             error = null;
             if (IsProgressProtected)
@@ -528,15 +781,45 @@ namespace InspectionWidget.Planning
             }
             if (_progressStore == null)
                 return;
-            InspectionProgressSnapshot snapshot = _plan.CreateSnapshot();
-            if (_progressStore.TrySave(snapshot, out error))
+
+            string rootPath = _config != null ? _config.RootPath : null;
+            string metaDir = System.IO.Path.GetDirectoryName(_progressStore.Path);
+            string lockScopeRoot = string.IsNullOrWhiteSpace(rootPath) ? metaDir : rootPath;
+
+            CaptureDirectoryLock dirLock;
+            string lockErr;
+            if (!CaptureDirectoryLock.TryAcquirePair(lockScopeRoot, metaDir, CaptureDirectoryLock.DefaultTimeout, out dirLock, out lockErr))
             {
-                _progressSaveError = null;
+                _progressSaveError = lockErr;
+                error = lockErr;
+                return;
             }
-            else
+
+            using (dirLock)
             {
-                _progressSaveError = error ?? "写入巡检进度失败。";
-                error = _progressSaveError;
+                if (!allowOverwriteAfterBackup)
+                {
+                    // 写入前确认原文件未在外部被损坏（首次不存在允许写入）
+                    InspectionProgressSnapshot diskSnap;
+                    string loadErr;
+                    if (!_progressStore.TryLoad(out diskSnap, out loadErr))
+                    {
+                        _progressProtectError = loadErr ?? "巡检进度已损坏或不可读，已拒绝覆盖原文件。";
+                        error = _progressProtectError;
+                        return;
+                    }
+                }
+
+                InspectionProgressSnapshot snapshot = _plan.CreateSnapshot();
+                if (_progressStore.TrySave(snapshot, out error))
+                {
+                    _progressSaveError = null;
+                }
+                else
+                {
+                    _progressSaveError = error ?? "写入巡检进度失败。";
+                    error = _progressSaveError;
+                }
             }
         }
     }

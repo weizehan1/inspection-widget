@@ -77,6 +77,10 @@ namespace InspectionWidget.Planning
         [DataMember(Name = "withdrawnBackupRelativePath", Order = 14, EmitDefaultValue = false)]
         public string WithdrawnBackupRelativePath { get; set; }
 
+        /// <summary>所属轮次标识：拆分按日历史与当前轮次勾选（P0-02）。</summary>
+        [DataMember(Name = "roundId", Order = 15, EmitDefaultValue = false)]
+        public string RoundId { get; set; }
+
         public CaptureRecord Clone()
         {
             return new CaptureRecord
@@ -95,7 +99,8 @@ namespace InspectionWidget.Planning
                 Status = Status,
                 Ownership = Ownership,
                 PreviousCaptureId = PreviousCaptureId,
-                WithdrawnBackupRelativePath = WithdrawnBackupRelativePath
+                WithdrawnBackupRelativePath = WithdrawnBackupRelativePath,
+                RoundId = RoundId
             };
         }
     }

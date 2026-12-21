@@ -91,6 +91,37 @@ namespace InspectionWidget.Storage
     }
 
     [DataContract]
+    public sealed class CaptureFrozenItem
+    {
+        [DataMember(Name = "txId")]
+        public string TxId { get; set; }
+
+        [DataMember(Name = "captureId", EmitDefaultValue = false)]
+        public string CaptureId { get; set; }
+
+        [DataMember(Name = "previousCaptureId", EmitDefaultValue = false)]
+        public string PreviousCaptureId { get; set; }
+
+        [DataMember(Name = "deviceId", EmitDefaultValue = false)]
+        public string DeviceId { get; set; }
+
+        [DataMember(Name = "dateKey", EmitDefaultValue = false)]
+        public string DateKey { get; set; }
+
+        [DataMember(Name = "rootPath")]
+        public string RootPath { get; set; }
+
+        [DataMember(Name = "relativePath")]
+        public string RelativePath { get; set; }
+
+        [DataMember(Name = "reason", EmitDefaultValue = false)]
+        public string Reason { get; set; }
+
+        [DataMember(Name = "frozenUtc")]
+        public DateTime FrozenUtc { get; set; }
+    }
+
+    [DataContract]
     public sealed class CaptureTxJournalDoc
     {
         [DataMember(Name = "version")]
@@ -98,13 +129,18 @@ namespace InspectionWidget.Storage
 
         [DataMember(Name = "entries")]
         public List<CaptureTxJournalEntry> Entries { get; set; }
+
+        /// <summary>持久化冻结项清单：保存其他设备 B、重载或日志裁剪均绝不得清除 A 的冻结态。</summary>
+        [DataMember(Name = "frozenItems", EmitDefaultValue = false)]
+        public List<CaptureFrozenItem> FrozenItems { get; set; }
     }
 
     /// <summary>
     /// 事务日志持久化层（P0-05 / P2-01）：
     /// - 严格校验日志路径不含 ADS / 控制字符 / 重解析点；
-    /// - 日志损坏或无法解析时直接进入安全冻结（fail-closed），绝不当作空日志覆盖！
-    /// - 原子写入并刷盘，保留未完成项与最近 64 条终态记录。
+    /// - 日志损坏、版本非法或字段损坏时直接进入安全冻结（fail-closed），绝不当作空日志覆盖；
+    /// - 持久化 FrozenItems 清单，裁剪与无关写入绝不抹除冻结项；
+    /// - 原子写入并刷盘，保留未完成项、冻结项与最近 64 条终态记录。
     /// </summary>
     public sealed class CaptureTransactionJournal
     {
@@ -166,7 +202,8 @@ namespace InspectionWidget.Storage
                 doc = new CaptureTxJournalDoc
                 {
                     Version = CurrentJournalVersion,
-                    Entries = new List<CaptureTxJournalEntry>()
+                    Entries = new List<CaptureTxJournalEntry>(),
+                    FrozenItems = new List<CaptureFrozenItem>()
                 };
                 return true;
             }
@@ -198,14 +235,44 @@ namespace InspectionWidget.Storage
                         error = FrozenReason;
                         return false;
                     }
+                    if (loaded.Version < 1 || loaded.Version > CurrentJournalVersion)
+                    {
+                        Freeze("事务日志版本不受支持（" + loaded.Version + "），已安全冻结。");
+                        error = FrozenReason;
+                        return false;
+                    }
                     for (int i = 0; i < loaded.Entries.Count; i++)
                     {
                         CaptureTxJournalEntry e = loaded.Entries[i];
-                        if (e == null || string.IsNullOrWhiteSpace(e.TxId))
+                        if (e == null
+                            || string.IsNullOrWhiteSpace(e.TxId)
+                            || string.IsNullOrWhiteSpace(e.RootPath)
+                            || string.IsNullOrWhiteSpace(e.RelativePath)
+                            || e.LengthBytes < 0
+                            || e.ExpectedRevision < 0
+                            || !Enum.IsDefined(typeof(CaptureTxOperationType), e.OperationType)
+                            || !Enum.IsDefined(typeof(CaptureTxPhase), e.Phase))
                         {
-                            Freeze("事务日志第 " + (i + 1) + " 条记录损坏，已安全冻结。");
+                            Freeze("事务日志第 " + (i + 1) + " 条记录结构损坏，已安全冻结。");
                             error = FrozenReason;
                             return false;
+                        }
+                    }
+                    if (loaded.FrozenItems == null)
+                    {
+                        loaded.FrozenItems = new List<CaptureFrozenItem>();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < loaded.FrozenItems.Count; i++)
+                        {
+                            CaptureFrozenItem f = loaded.FrozenItems[i];
+                            if (f == null || string.IsNullOrWhiteSpace(f.RootPath) || string.IsNullOrWhiteSpace(f.RelativePath))
+                            {
+                                Freeze("事务日志冻结索引第 " + (i + 1) + " 项损坏，已安全冻结。");
+                                error = FrozenReason;
+                                return false;
+                            }
                         }
                     }
                     IsFrozen = false;
@@ -220,6 +287,92 @@ namespace InspectionWidget.Storage
                 error = FrozenReason;
                 return false;
             }
+        }
+
+        public static void EnsureFrozenItem(CaptureTxJournalDoc doc, CaptureTxJournalEntry entry, string reason, DateTime utcNow)
+        {
+            if (doc == null || entry == null) return;
+            if (doc.FrozenItems == null)
+                doc.FrozenItems = new List<CaptureFrozenItem>();
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(entry.RootPath);
+            string normRel = (entry.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            for (int i = 0; i < doc.FrozenItems.Count; i++)
+            {
+                CaptureFrozenItem f = doc.FrozenItems[i];
+                if (string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), normRoot, StringComparison.Ordinal)
+                    && string.Equals((f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp))
+                {
+                    if (!string.IsNullOrEmpty(entry.CaptureId)) f.CaptureId = entry.CaptureId;
+                    if (!string.IsNullOrEmpty(entry.PreviousCaptureId)) f.PreviousCaptureId = entry.PreviousCaptureId;
+                    if (!string.IsNullOrEmpty(reason)) f.Reason = reason;
+                    f.TxId = entry.TxId;
+                    f.FrozenUtc = utcNow;
+                    return;
+                }
+            }
+            doc.FrozenItems.Add(new CaptureFrozenItem
+            {
+                TxId = entry.TxId,
+                CaptureId = entry.CaptureId,
+                PreviousCaptureId = entry.PreviousCaptureId,
+                DeviceId = entry.DeviceId,
+                DateKey = entry.DateKey,
+                RootPath = entry.RootPath,
+                RelativePath = normRel,
+                Reason = reason ?? "事务未完成提交，已冻结待人工核对。",
+                FrozenUtc = utcNow
+            });
+        }
+
+        public static bool IsFrozenFor(CaptureTxJournalDoc doc, string rootPath, string relPath, string captureId)
+        {
+            if (doc == null) return false;
+            string normRoot = CaptureDirectoryLock.NormalizeScopeKey(rootPath);
+            string normRel = (relPath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            StringComparison cmp = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            if (doc.FrozenItems != null)
+            {
+                for (int i = 0; i < doc.FrozenItems.Count; i++)
+                {
+                    CaptureFrozenItem f = doc.FrozenItems[i];
+                    if (string.Equals(CaptureDirectoryLock.NormalizeScopeKey(f.RootPath), normRoot, StringComparison.Ordinal))
+                    {
+                        if (!string.IsNullOrEmpty(normRel)
+                            && string.Equals((f.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp))
+                            return true;
+                        if (!string.IsNullOrEmpty(captureId)
+                            && (string.Equals(f.CaptureId, captureId, StringComparison.Ordinal)
+                                || string.Equals(f.PreviousCaptureId, captureId, StringComparison.Ordinal)))
+                            return true;
+                    }
+                }
+            }
+
+            if (doc.Entries != null)
+            {
+                for (int i = 0; i < doc.Entries.Count; i++)
+                {
+                    CaptureTxJournalEntry e = doc.Entries[i];
+                    if (e.Phase != CaptureTxPhase.NeedsReview) continue;
+                    if (string.Equals(CaptureDirectoryLock.NormalizeScopeKey(e.RootPath), normRoot, StringComparison.Ordinal))
+                    {
+                        if (!string.IsNullOrEmpty(normRel)
+                            && string.Equals((e.RelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/'), normRel, cmp))
+                            return true;
+                        if (!string.IsNullOrEmpty(captureId)
+                            && (string.Equals(e.CaptureId, captureId, StringComparison.Ordinal)
+                                || string.Equals(e.PreviousCaptureId, captureId, StringComparison.Ordinal)))
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public bool TrySave(CaptureTxJournalDoc doc, out string error)
@@ -242,8 +395,10 @@ namespace InspectionWidget.Storage
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
                 doc.Version = CurrentJournalVersion;
+                if (doc.FrozenItems == null)
+                    doc.FrozenItems = new List<CaptureFrozenItem>();
 
-                // 仅保留未完成/待核对项 + 最近 64 条终态记录
+                // 仅保留所有非终态/NeedsReview 记录 + 最近 64 条终态记录；FrozenItems 永不裁剪！
                 if (doc.Entries.Count > 128)
                 {
                     var keep = new List<CaptureTxJournalEntry>();
@@ -282,6 +437,11 @@ namespace InspectionWidget.Storage
 
         public bool TryUpsert(CaptureTxJournalEntry entry, out string error)
         {
+            return TryUpsert(entry, false, null, out error);
+        }
+
+        public bool TryUpsert(CaptureTxJournalEntry entry, bool addFrozenItem, string frozenReason, out string error)
+        {
             error = null;
             CaptureTxJournalDoc doc;
             if (!TryLoad(out doc, out error))
@@ -291,6 +451,8 @@ namespace InspectionWidget.Storage
                 return string.Equals(e.TxId, entry.TxId, StringComparison.Ordinal);
             });
             doc.Entries.Add(entry);
+            if (addFrozenItem || entry.Phase == CaptureTxPhase.NeedsReview)
+                EnsureFrozenItem(doc, entry, frozenReason, entry.UpdatedUtc == default(DateTime) ? DateTime.UtcNow : entry.UpdatedUtc);
             return TrySave(doc, out error);
         }
 

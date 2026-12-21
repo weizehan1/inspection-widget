@@ -81,7 +81,7 @@ namespace InspectionWidget.Presentation.Settings
             Dock = DockStyle.Fill;
             AutoScroll = true;
             DoubleBuffered = true;
-            BackColor = UiTheme.PageBackColor;
+            BackColor = UiTheme.EffectivePageBack;
             AccessibleName = "存储与显示设置页";
             AccessibleRole = AccessibleRole.Client;
 
@@ -91,8 +91,8 @@ namespace InspectionWidget.Presentation.Settings
             {
                 Text = "存储与显示",
                 Font = fonts.Title,
-                ForeColor = UiTheme.PrimaryTextColor,
-                BackColor = UiTheme.PageBackColor,
+                ForeColor = UiTheme.EffectivePrimaryText,
+                BackColor = UiTheme.EffectivePageBack,
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -390,17 +390,25 @@ namespace InspectionWidget.Presentation.Settings
             PerformFlatLayout(true);
         }
 
+        public int ContentVersion
+        {
+            get { return _contentVersion; }
+        }
+
         public void SetRootStatus(bool visible, string text, Color color)
         {
-            bool changed = _statusVisible != visible;
+            string nextText = text ?? string.Empty;
+            bool visChanged = _statusVisible != visible;
+            bool textChanged = !string.Equals(RootStatusLabel.Text, nextText, StringComparison.Ordinal);
             _statusVisible = visible;
-            if (!string.Equals(RootStatusLabel.Text, text ?? string.Empty, StringComparison.Ordinal))
-                RootStatusLabel.Text = text ?? string.Empty;
+            if (textChanged)
+                RootStatusLabel.Text = nextText;
             if (RootStatusLabel.ForeColor != color)
                 RootStatusLabel.ForeColor = color;
-            if (RootStatusLabel.Visible != visible)
-                RootStatusLabel.Visible = visible;
-            if (changed)
+            // P1-02：直接显式赋值 Visible，绝不依赖读取继承 Visible 做条件比较
+            RootStatusLabel.Visible = visible;
+            // P2-02：同一可见状态下提示文字变更亦递增内容版本，防止布局高度缓存陈旧
+            if (visChanged || (visible && textChanged))
             {
                 _contentVersion++;
                 PerformFlatLayout(false);
@@ -624,8 +632,8 @@ namespace InspectionWidget.Presentation.Settings
             int ox = AutoScrollPosition.X;
             int oy = AutoScrollPosition.Y;
             UiTheme.UiFontSet fonts = UiTheme.GetFonts(_metrics.Scale);
-            using (var cardBrush = new SolidBrush(UiTheme.CardBackColor))
-            using (var borderPen = new Pen(UiTheme.BorderColor, 1f))
+            using (var cardBrush = new SolidBrush(UiTheme.EffectiveCardBack))
+            using (var borderPen = new Pen(UiTheme.EffectiveBorder, 1f))
             {
                 DrawCard(e.Graphics, res.StorageCardBounds, res.StorageCardHeadingBounds, "存储与界面", fonts.BodyBold, cardBrush, borderPen, ox, oy);
                 DrawCard(e.Graphics, res.PlanCardBounds, res.PlanCardHeadingBounds, "巡检计划", fonts.BodyBold, cardBrush, borderPen, ox, oy);
@@ -640,7 +648,7 @@ namespace InspectionWidget.Presentation.Settings
             g.FillRectangle(fill, r);
             g.DrawRectangle(border, r.X, r.Y, r.Width - 1, r.Height - 1);
             var hr = new Rectangle(headingRect.X + ox, headingRect.Y + oy, headingRect.Width, headingRect.Height);
-            TextMetrics.DrawSingleLine(g, heading, font, hr, UiTheme.PrimaryTextColor, TextFormatFlags.Left);
+            TextMetrics.DrawSingleLine(g, heading, font, hr, UiTheme.EffectivePrimaryText, TextFormatFlags.Left);
         }
 
         private static void SetBoundsOffset(Control control, Rectangle rect, int ox, int oy)

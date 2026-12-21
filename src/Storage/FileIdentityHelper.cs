@@ -96,6 +96,9 @@ namespace InspectionWidget.Storage
             uint cchFilePath,
             uint dwFlags);
 
+        private const uint ERROR_FILE_NOT_FOUND = 2;
+        private const uint ERROR_PATH_NOT_FOUND = 3;
+
         public bool TryCheckPathNoReparse(string rootNormalized, string fullPath, out string error)
         {
             error = null;
@@ -115,33 +118,33 @@ namespace InspectionWidget.Storage
             {
                 try
                 {
-                    bool exists = File.Exists(current) || Directory.Exists(current);
-                    if (exists)
+                    if (Environment.OSVersion.Platform == PlatformID.Win32NT)
                     {
-                        FileAttributes attrs = File.GetAttributes(current);
-                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        // 直接以 OPEN_REPARSE_POINT 打开句柄，避免 File.Exists 混淆“不存在”与“无权限”
+                        using (SafeFileHandle h = CreateFileW(
+                            current,
+                            0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            IntPtr.Zero,
+                            OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                            IntPtr.Zero))
                         {
-                            error = "检测到符号链接或目录联接点，已拒绝操作。";
-                            return false;
-                        }
-                        if (Environment.OSVersion.Platform == PlatformID.Win32NT)
-                        {
-                            // 二次以 OPEN_REPARSE_POINT 句柄确认，防止属性欺骗
-                            using (SafeFileHandle h = CreateFileW(
-                                current,
-                                0,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                IntPtr.Zero,
-                                OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                IntPtr.Zero))
+                            if (h.IsInvalid)
                             {
-                                if (h.IsInvalid)
+                                int err = Marshal.GetLastWin32Error();
+                                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
                                 {
-                                    int err = Marshal.GetLastWin32Error();
+                                    // 仅确认文件或目录确实不存在时继续检查父目录
+                                }
+                                else
+                                {
                                     error = "无法验证路径属性（Win32 错误 " + err + "），已拒绝操作。";
                                     return false;
                                 }
+                            }
+                            else
+                            {
                                 BY_HANDLE_FILE_INFORMATION info;
                                 if (!GetFileInformationByHandle(h, out info))
                                 {
@@ -155,6 +158,24 @@ namespace InspectionWidget.Storage
                                     return false;
                                 }
                             }
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            FileAttributes attrs = File.GetAttributes(current);
+                            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                            {
+                                error = "检测到符号链接或目录联接点，已拒绝操作。";
+                                return false;
+                            }
+                        }
+                        catch (FileNotFoundException)
+                        {
+                        }
+                        catch (DirectoryNotFoundException)
+                        {
                         }
                     }
                 }
@@ -314,13 +335,17 @@ namespace InspectionWidget.Storage
                 error = "检测到重解析点/符号链接，已拒绝操作。";
                 return false;
             }
+            if (info.nNumberOfLinks == 0)
+            {
+                error = "文件链接数无效（0），已安全拒绝。";
+                return false;
+            }
             if (info.nNumberOfLinks > 1)
             {
                 error = "检测到硬链接（链接数 " + info.nNumberOfLinks + " > 1），已安全拒绝。";
                 return false;
             }
 
-            string finalPath = fallbackPath;
             var sb = new StringBuilder(512);
             uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
             if (len >= sb.Capacity)
@@ -328,12 +353,25 @@ namespace InspectionWidget.Storage
                 sb = new StringBuilder((int)len + 4);
                 len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
             }
-            if (len > 0 && len < sb.Capacity)
+            if (len == 0 || len >= sb.Capacity)
             {
-                finalPath = StripExtendedLengthPrefix(sb.ToString());
+                int err = Marshal.GetLastWin32Error();
+                error = "无法解析文件最终规范路径（Win32 错误 " + err + "），已安全拒绝。";
+                return false;
+            }
+            string finalPath = StripExtendedLengthPrefix(sb.ToString());
+            if (string.IsNullOrWhiteSpace(finalPath))
+            {
+                error = "解析的文件最终规范路径为空，已安全拒绝。";
+                return false;
             }
 
             ulong fileIndex = (((ulong)info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+            if (info.dwVolumeSerialNumber == 0 && fileIndex == 0)
+            {
+                error = "无法获取有效卷序列号或文件索引 ID，已安全拒绝。";
+                return false;
+            }
             long length = (long)((((ulong)info.nFileSizeHigh) << 32) | info.nFileSizeLow);
 
             identity = new FileHandleIdentity
@@ -346,6 +384,67 @@ namespace InspectionWidget.Storage
                 LengthBytes = length
             };
             return true;
+        }
+
+        public static bool TryResolveDirectoryFinalPath(string dirPath, out string finalPath, out string error)
+        {
+            finalPath = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(dirPath))
+            {
+                error = "目录路径为空。";
+                return false;
+            }
+            try
+            {
+                string full = StripExtendedLengthPrefix(Path.GetFullPath(dirPath));
+                if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                {
+                    using (SafeFileHandle h = CreateFileW(
+                        full,
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        IntPtr.Zero))
+                    {
+                        if (h.IsInvalid)
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                            {
+                                finalPath = full;
+                                return true;
+                            }
+                            error = "无法打开目录句柄（Win32 错误 " + err + "）。";
+                            return false;
+                        }
+                        var sb = new StringBuilder(512);
+                        uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
+                        if (len >= sb.Capacity)
+                        {
+                            sb = new StringBuilder((int)len + 4);
+                            len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, FILE_NAME_NORMALIZED);
+                        }
+                        if (len == 0 || len >= sb.Capacity)
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            error = "无法解析目录最终路径（Win32 错误 " + err + "）。";
+                            return false;
+                        }
+                        finalPath = StripExtendedLengthPrefix(sb.ToString());
+                        return true;
+                    }
+                }
+                finalPath = full;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "解析目录最终路径失败：" + ex.Message;
+                return false;
+            }
         }
 
         public static string StripExtendedLengthPrefix(string path)

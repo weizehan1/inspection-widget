@@ -80,6 +80,7 @@ namespace InspectionWidget.Planning
             }
 
             var records = new List<CaptureRecord>();
+            var inRootSavedPaths = new List<string>();
             var externalPaths = new List<string>();
             var savedPaths = v1.SavedPaths != null ? new List<string>(v1.SavedPaths) : new List<string>();
             int unknownCount = 0;
@@ -94,6 +95,7 @@ namespace InspectionWidget.Planning
                 if (!string.IsNullOrWhiteSpace(allowedRootPath)
                     && TryMakeSafeRelative(allowedRootPath, path, out relPath))
                 {
+                    inRootSavedPaths.Add(path);
                     records.Add(new CaptureRecord
                     {
                         CaptureId = "legacy-" + Guid.NewGuid().ToString("N").Substring(0, 12),
@@ -101,6 +103,7 @@ namespace InspectionWidget.Planning
                         DeviceName = null,
                         OperationId = "v1-migrate",
                         RelativePath = relPath,
+                        RoundId = v1.RoundId,
                         IsStaged = false,
                         CapturedUtc = DateTime.SpecifyKind(v1.Date.Date, DateTimeKind.Utc),
                         Revision = 1,
@@ -119,7 +122,7 @@ namespace InspectionWidget.Planning
             if (unknownCount > 0 || externalCount > 0)
             {
                 warning = "已从 v1 迁移：保留 " + unknownCount + " 条历史路径（归属未知，不可自动覆盖）"
-                    + (externalCount > 0 ? "，隔离 " + externalCount + " 条外来路径。" : "。");
+                    + (externalCount > 0 ? "，隔离 " + externalCount + " 条外来路径（已从正常保存路径剥离）。" : "。");
             }
 
             return new InspectionProgressSnapshot
@@ -134,7 +137,8 @@ namespace InspectionWidget.Planning
                 VisitedDevices = v1.VisitedDevices != null ? new List<string>(v1.VisitedDevices) : new List<string>(),
                 CompletionPrompted = v1.CompletionPrompted,
                 CompletionPending = v1.CompletionPending,
-                SavedPaths = savedPaths,
+                // P0-02：外来路径彻底从 SavedPaths 剥离，仅保留在 LegacyExternalPaths 隔离清单
+                SavedPaths = inRootSavedPaths,
                 CaptureRecords = records,
                 LatestCaptureByDevice = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
                 LegacyExternalPaths = externalPaths

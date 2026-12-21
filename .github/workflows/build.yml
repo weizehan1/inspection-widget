@@ -59,23 +59,31 @@ jobs:
           Write-Host "MSBuild: $msbuild"
           "MSBUILD_PATH=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: 构建主程序（Release）
+      - name: 构建主程序（Release + 0 CS2002 / 0 警告门禁）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           & $env:MSBUILD_PATH InspectionWidget.sln /p:Configuration=Release /p:Platform="Any CPU" /m "/flp:LogFile=ci-logs\msbuild-app.log;Verbosity=normal;Encoding=UTF-8"
           $msbuildExit = $LASTEXITCODE
           if ($msbuildExit -ne 0) { throw "主程序 MSBuild 构建失败，退出码 $msbuildExit" }
+          $appLog = Get-Content -Path ci-logs\msbuild-app.log -Raw -Encoding utf8
+          if ($appLog -match 'CS2002') { throw "主程序 MSBuild 日志出现 CS2002 重复源文件警告！" }
+          $appWarnings = [regex]::Matches($appLog, '(?m):\s*warning\s+[A-Z]+\d+:').Count
+          if ($appWarnings -gt 0) { throw "主程序 MSBuild 日志存在 $appWarnings 条编译警告，要求 0 警告。" }
 
-      - name: 构建测试工程（Release）
+      - name: 构建测试工程（Release + 0 CS2002 / 0 警告门禁）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           & $env:MSBUILD_PATH tests\InspectionWidget.Tests.csproj /p:Configuration=Release /p:Platform=AnyCPU "/flp:LogFile=ci-logs\msbuild-tests.log;Verbosity=normal;Encoding=UTF-8"
           $msbuildExit = $LASTEXITCODE
           if ($msbuildExit -ne 0) { throw "测试工程 MSBuild 构建失败，退出码 $msbuildExit" }
+          $testLog = Get-Content -Path ci-logs\msbuild-tests.log -Raw -Encoding utf8
+          if ($testLog -match 'CS2002') { throw "测试工程 MSBuild 日志出现 CS2002 重复源文件警告！" }
+          $testWarnings = [regex]::Matches($testLog, '(?m):\s*warning\s+[A-Z]+\d+:').Count
+          if ($testWarnings -gt 0) { throw "测试工程 MSBuild 日志存在 $testWarnings 条编译警告，要求 0 警告。" }
 
-      - name: 运行纯逻辑与集成测试（500+ 条 + 必跑套件清单）
+      - name: 运行纯逻辑与集成测试（508+ 条 + 精确集合与必跑套件门禁）
         shell: pwsh
         run: |
           try { chcp 65001 2>$null | Out-Null } catch {}
@@ -91,34 +99,50 @@ jobs:
           $reportedTotal = [int]$matches[1]
           $reportedPass = [int]$matches[2]
           $reportedFail = [int]$matches[3]
-          $passCount = ([regex]::Matches($raw, '(?m)^\[PASS\]')).Count
+          $logicNames = [regex]::Matches($raw, '(?m)^\[PASS\]\s+(.+?)\r?$') | ForEach-Object { $_.Groups[1].Value.Trim() }
+          $passCount = $logicNames.Count
           Write-Host "逻辑测试通过数：$passCount（汇总：$reportedPass / $reportedTotal）"
           if ($reportedFail -ne 0) { throw "逻辑测试汇总报告失败数为 $reportedFail。" }
-          if ($reportedTotal -lt 500) { throw "纯逻辑测试总数低于预期基线 500：实际为 $reportedTotal 条。" }
+          if ($reportedTotal -lt 508) { throw "纯逻辑测试总数低于轮次 3 基线 508：实际为 $reportedTotal 条。" }
           if ($passCount -ne $reportedTotal -or $reportedPass -ne $reportedTotal) {
             throw "预期 [PASS] 与汇总均等于 $reportedTotal，实际 [PASS]=$passCount、汇总通过=$reportedPass。"
           }
+          $dupLogic = $logicNames | Group-Object | Where-Object { $_.Count -gt 1 }
+          if ($dupLogic) {
+            $dupList = ($dupLogic | ForEach-Object { "$($_.Name) (x$($_.Count))" }) -join '; '
+            throw "逻辑测试日志存在重名用例：$dupList"
+          }
           $requiredSuites = @(
-            'R2-P0-01',
-            'R2-P0-02',
-            'R2-P0-02b',
-            'R2-P0-03',
-            'R2-P0-04',
-            'R2-P0-04b',
-            'R2-P0-05',
-            'R2-P0-05b',
-            'R2-P0-06',
-            'R2-P0-07',
-            'R2-P1-05/P1-08/P2-02'
+            'R2-P0-01：',
+            'R2-P0-02：',
+            'R2-P0-02b：',
+            'R2-P0-03：',
+            'R2-P0-04：',
+            'R2-P0-04b：',
+            'R2-P0-05：',
+            'R2-P0-05b：',
+            'R2-P0-06：',
+            'R2-P0-07：',
+            'R2-P1-05/P1-08/P2-02：',
+            'R3-P0-01：',
+            'R3-P0-02：',
+            'R3-P0-03：',
+            'R3-P0-04：',
+            'R3-P0-05：',
+            'R3-P0-06：',
+            'R3-P0-07：',
+            'R3-P1-05：'
           )
           foreach ($s in $requiredSuites) {
-            if (-not $raw.Contains("[PASS] $s")) {
+            $matched = $logicNames | Where-Object { $_.StartsWith($s, [System.StringComparison]::Ordinal) }
+            if (-not $matched) {
               throw "缺少必跑逻辑测试套件：$s"
             }
           }
+          $logicNames | Out-File -FilePath ci-logs\logic-test-names.txt -Encoding utf8
           "LOGIC_TOTAL=$reportedTotal" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: 运行含 Windows 窗体全量测试（500+ 逻辑 + 独立 44+ UI 差集门禁）
+      - name: 运行含 Windows 窗体全量测试（精确测试名集合差集 >= 44 门禁）
         shell: pwsh
         run: |
           try { chcp 65001 2>$null | Out-Null } catch {}
@@ -134,26 +158,47 @@ jobs:
           $reportedTotal = [int]$matches[1]
           $reportedPass = [int]$matches[2]
           $reportedFail = [int]$matches[3]
-          $passCount = ([regex]::Matches($raw, '(?m)^\[PASS\]')).Count
+          $allNames = [regex]::Matches($raw, '(?m)^\[PASS\]\s+(.+?)\r?$') | ForEach-Object { $_.Groups[1].Value.Trim() }
+          $passCount = $allNames.Count
           $logicTotal = [int]$env:LOGIC_TOTAL
-          $uiDelta = $reportedTotal - $logicTotal
-          Write-Host "全量测试通过数：$passCount（逻辑=$logicTotal，UI 独立差集=$uiDelta，汇总=$reportedPass / $reportedTotal）"
           if ($reportedFail -ne 0) { throw "全量测试汇总报告失败数为 $reportedFail。" }
-          if ($uiDelta -lt 44) { throw "Windows UI 独立差集总数低于预期基线 44（24 SettingsUi + 20 MainFormUi）：实际为 $uiDelta 条。" }
           if ($passCount -ne $reportedTotal -or $reportedPass -ne $reportedTotal) {
             throw "预期 [PASS] 与汇总均等于 $reportedTotal，实际 [PASS]=$passCount、汇总通过=$reportedPass。"
           }
-          $requiredUiTests = @(
-            '设备关联选择器支持绑定/解绑并实时提示失效绑定',
-            '存储与显示页显式提供隐私模式与减少动效开关并往返保存',
-            '异步应用设置（FreezeSnapshot 后台落盘）不阻塞 UI 消息泵且完成后刷新',
-            '当前焦点任务区与打包今日截图入口可见且按钮不裁切',
-            '长中文标题单列切换后区高与实际排版总高一致且不重叠',
-            'WithdrawConfirmDialog 严格核对文件名才启用确认按钮'
+          $dupAll = $allNames | Group-Object | Where-Object { $_.Count -gt 1 }
+          if ($dupAll) {
+            $dupList = ($dupAll | ForEach-Object { "$($_.Name) (x$($_.Count))" }) -join '; '
+            throw "全量测试日志存在重名用例：$dupList"
+          }
+          # P1-06：按完整测试名集合精确计算差集（禁止重名、禁止模糊前缀匹配）
+          $logicSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+          foreach ($ln in (Get-Content -Path ci-logs\logic-test-names.txt -Encoding utf8)) {
+            if (-not [string]::IsNullOrWhiteSpace($ln)) { [void]$logicSet.Add($ln.Trim()) }
+          }
+          $allSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+          foreach ($an in $allNames) { [void]$allSet.Add($an) }
+          foreach ($ln in $logicSet) {
+            if (-not $allSet.Contains($ln)) {
+              throw "全量测试缺失逻辑测试精确条目：$ln"
+            }
+          }
+          $uiOnly = @($allNames | Where-Object { -not $logicSet.Contains($_) })
+          $uiDelta = $uiOnly.Count
+          Write-Host "全量测试通过数：$passCount（逻辑=$($logicSet.Count)，UI 精确集合差集=$uiDelta，汇总=$reportedPass / $reportedTotal）"
+          if ($uiDelta -lt 44) { throw "Windows UI 精确集合差集低于预期基线 44：实际为 $uiDelta 条。" }
+          $requiredUiExact = @(
+            'UI：设备关联选择器支持绑定/解绑并实时提示失效绑定',
+            'UI：存储与显示页显式提供隐私模式与减少动效开关并往返保存',
+            'UI：异步应用设置（FreezeSnapshot 后台落盘）不阻塞 UI 消息泵且完成后刷新',
+            'UI-Main：当前焦点任务区与打包今日截图入口可见且按钮不裁切',
+            'UI-Main：长中文标题单列切换后区高与实际排版总高一致且不重叠',
+            'UI-Main：WithdrawConfirmDialog 严格核对文件名才启用确认按钮'
           )
-          foreach ($t in $requiredUiTests) {
-            if (-not $raw.Contains($t)) {
-              throw "缺少必跑 Windows UI 测试：$t"
+          $uiSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+          foreach ($u in $uiOnly) { [void]$uiSet.Add($u) }
+          foreach ($t in $requiredUiExact) {
+            if (-not $uiSet.Contains($t)) {
+              throw "UI 精确差集中缺少必跑 Windows UI 测试：$t"
             }
           }
 
