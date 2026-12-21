@@ -10,6 +10,12 @@ namespace InspectionWidget.Presentation.Layout
     /// </summary>
     public static class TextMetrics
     {
+        /// <summary>测量用标志：严禁传入 VerticalCenter/HorizontalCenter，避免 Win32 DrawTextEx 返回居中半高度。</summary>
+        public const TextFormatFlags MeasureFlags =
+            TextFormatFlags.SingleLine
+            | TextFormatFlags.NoPrefix
+            | TextFormatFlags.NoPadding;
+
         public const TextFormatFlags ButtonFlags =
             TextFormatFlags.SingleLine
             | TextFormatFlags.VerticalCenter
@@ -37,8 +43,8 @@ namespace InspectionWidget.Presentation.Layout
         {
             if (string.IsNullOrEmpty(text))
                 return Size.Empty;
-            // Windows Win32 DrawTextEx 对 int.MaxValue/2 可能产生异常宽度；使用 Size.Empty / 合理上限。
-            Size raw = TextRenderer.MeasureText(text, font, new Size(32767, 32767), ButtonFlags);
+            // 传入 Size.Empty 且不带 VerticalCenter，确保 Win32 DT_CALCRECT 返回真实紧凑文本宽高。
+            Size raw = TextRenderer.MeasureText(text, font, Size.Empty, MeasureFlags);
             // 补偿 GDI/libgdiplus 轻微字距差异（+2px 安全余量）
             return new Size(Math.Max(0, raw.Width + 2), Math.Max(0, raw.Height));
         }
@@ -99,7 +105,7 @@ namespace InspectionWidget.Presentation.Layout
             if (string.IsNullOrEmpty(text))
                 return Math.Max(0, minHeight);
             int w = Math.Max(24, maxWidth);
-            Size measured = TextRenderer.MeasureText(text, font, new Size(w, 32767), WrapFlags);
+            Size measured = TextRenderer.MeasureText(text, font, new Size(w, 0), WrapFlags);
             return Math.Max(minHeight, measured.Height + 2);
         }
 
