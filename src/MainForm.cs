@@ -5512,7 +5512,7 @@ namespace InspectionWidget
                 }
                 try
                 {
-                    BeginInvoke(new Action(delegate { OnSaveCompleted(result, image, request, completesCapture, saveGeneration, committedRec); }));
+                    BeginInvoke(new Action(delegate { OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, committedRec); }));
                 }
                 catch (Exception)
                 {
@@ -5526,10 +5526,10 @@ namespace InspectionWidget
 
         private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration)
         {
-            OnSaveCompleted(result, image, request, completesCapture, saveGeneration, null);
+            OnSaveCompletedCore(result, image, request, completesCapture, saveGeneration, null);
         }
 
-        private void OnSaveCompleted(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec)
+        private void OnSaveCompletedCore(StorageSaveResult result, Bitmap image, CaptureRequest request, bool completesCapture, int saveGeneration, CaptureRecord committedRec)
         {
             if (_formClosing || IsDisposed)
             {
