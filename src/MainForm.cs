@@ -11,6 +11,7 @@ using InspectionWidget.Credentials;
 using InspectionWidget.Links;
 using InspectionWidget.Native;
 using InspectionWidget.Planning;
+using InspectionWidget.Presentation.Controls;
 using InspectionWidget.Presentation.Layout;
 using IClock = InspectionWidget.Storage.IClock;
 using InspectionFolderNavigator = InspectionWidget.Storage.InspectionFolderNavigator;
@@ -157,6 +158,23 @@ namespace InspectionWidget
         private int _pendingGeneration;
         private bool _saveInFlight;
         private ToolTip _rootToolTip;
+        private ReviewStrip _reviewStrip;
+        private readonly ThumbnailCache _thumbCache = new ThumbnailCache();
+        private string _lastSavedDevice;
+        private string _lastSavedPath;
+        private bool _privacyMode;
+        private bool _recaptureModeActive;
+
+        public bool PrivacyMode
+        {
+            get { return _privacyMode; }
+            set
+            {
+                _privacyMode = value;
+                if (_reviewStrip != null && !_reviewStrip.IsDisposed)
+                    _reviewStrip.PrivacyMode = value;
+            }
+        }
 
         // 设备名单校验错误（手改 config 造成）：非 null 时常驻提示并禁用设备按钮
         private string _deviceListError;
@@ -477,6 +495,12 @@ namespace InspectionWidget
                     _pendingGeneration++;
                 }
                 if (_rootToolTip != null) _rootToolTip.Dispose();
+                if (_reviewStrip != null)
+                {
+                    _reviewStrip.Dispose();
+                    _reviewStrip = null;
+                }
+                _thumbCache.Dispose();
                 if (_titleToolTip != null) _titleToolTip.Dispose();
                 if (_deviceToolTip != null) _deviceToolTip.Dispose();
                 if (_deviceRowToolTip != null) _deviceRowToolTip.Dispose();
@@ -1239,6 +1263,12 @@ namespace InspectionWidget
             bottomPanel.Controls.Add(_usbSyncButton);
             bottomPanel.Controls.Add(_openFolderButton);
             bottomPanel.Controls.Add(_rootLabel);
+            _reviewStrip = new ReviewStrip(CurrentMetrics);
+            _reviewStrip.ViewRequested += OpenSavedImageFile;
+            _reviewStrip.RecaptureRequested += BeginRecaptureForDevice;
+            _reviewStrip.UnmarkRequested += OnUnmarkDeviceClicked;
+            _reviewStrip.Dismissed += delegate { LayoutSections(); };
+            Controls.Add(_reviewStrip);
             Controls.Add(bottomPanel);
 
             _feedbackTimer = new Timer { Interval = 2000 };
@@ -1459,14 +1489,17 @@ namespace InspectionWidget
         /// <summary>标题与底栏固定；中间内容放入滚动宿主并随可用宽度自动对齐（无横向滚动条）。</summary>
         private void LayoutSections()
         {
+            int w = PanelWidthNow;
             int titleHeight = M(PanelLayout.SchemeBHeaderHeight);
             int bottomHeight = _bottomPanel != null && _bottomPanel.Height > 0
                 ? _bottomPanel.Height
                 : M(PanelLayout.SchemeBFooterHeight);
-            int scrollHeight = Math.Max(0, ClientSize.Height - titleHeight - bottomHeight);
+            int stripH = (_reviewStrip != null && _reviewStrip.Visible)
+                ? _reviewStrip.ComputeDesiredHeight(w)
+                : 0;
+            int scrollHeight = Math.Max(0, ClientSize.Height - titleHeight - bottomHeight - stripH);
             int totalContentHeight = ComputeScrollContentHeight();
             bool needsVScroll = totalContentHeight > scrollHeight;
-            int w = PanelWidthNow;
             int margin = M(SideMargin);
             int hostWidth = w - (needsVScroll ? SystemInformation.VerticalScrollBarWidth : 0);
             int innerWidth = Math.Max(M(180), hostWidth - margin * 2);
@@ -1554,6 +1587,12 @@ namespace InspectionWidget
             finally
             {
                 _scrollHost.ResumeLayout(true);
+            }
+            if (_reviewStrip != null && _reviewStrip.Visible)
+            {
+                int stripHeight = _reviewStrip.ComputeDesiredHeight(w);
+                _reviewStrip.Bounds = new Rectangle(0, ClientSize.Height - bottomHeight - stripHeight, w, stripHeight);
+                _reviewStrip.BringToFront();
             }
             _bottomPanel.Location = new Point(0, ClientSize.Height - bottomHeight);
         }
@@ -2505,7 +2544,12 @@ namespace InspectionWidget
 
             if (widget.Visited)
             {
-                var unmarkItem = new ToolStripMenuItem("恢复未点");
+                var recapItem = new ToolStripMenuItem("重截「" + device + "」（原图保留至成功）");
+                recapItem.Enabled = ScreenshotAvailable;
+                recapItem.Click += delegate { BeginRecaptureForDevice(device); };
+                _deviceRowMenu.Items.Add(recapItem);
+
+                var unmarkItem = new ToolStripMenuItem("撤销已点（仅取消勾选）");
                 unmarkItem.Click += delegate { OnUnmarkDeviceClicked(device); };
                 _deviceRowMenu.Items.Add(unmarkItem);
             }
@@ -3832,6 +3876,103 @@ namespace InspectionWidget
         /// 状态变化集中点：刷新视觉，并按状态统一启停钩子（Waiting→Start，其余→Stop）。
         /// 设备按钮、ExternalClick、Cancel 三条路径都只改状态机再调本方法，防钩子泄漏。
         /// </summary>
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            // 仅在面板焦点内响应 Ctrl+Z（不注册全局热键；文本框编辑时优先文本撤销）
+            if (keyData == (Keys.Control | Keys.Z)
+                && !(ActiveControl is TextBoxBase)
+                && _stateMachine != null && _stateMachine.State == PanelState.Idle
+                && !string.IsNullOrEmpty(_lastSavedDevice)
+                && ScreenshotAvailable)
+            {
+                BeginRecaptureForDevice(_lastSavedDevice);
+                return true;
+            }
+            if (keyData == Keys.Escape && _reviewStrip != null && _reviewStrip.Visible)
+            {
+                _reviewStrip.Dismiss();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void ShowReviewStripAsync(string deviceName, string fullPath, bool isStaged)
+        {
+            if (_reviewStrip == null || IsDisposed || _formClosing || !Visible)
+                return;
+            _reviewStrip.UpdateMetrics(CurrentMetrics);
+            _reviewStrip.PrivacyMode = _privacyMode;
+            _reviewStrip.ShowCapture(deviceName, fullPath, isStaged, null);
+            LayoutSections();
+
+            if (_privacyMode || string.IsNullOrWhiteSpace(fullPath))
+                return;
+            string capturedPath = fullPath;
+            string cacheKey = capturedPath + "|" + DateTime.UtcNow.Ticks;
+            _thumbCache.RequestAsync(capturedPath, cacheKey, M(64), M(64), delegate(string key, Bitmap thumb)
+            {
+                if (IsDisposed || _formClosing || _reviewStrip == null || _reviewStrip.IsDisposed)
+                {
+                    if (thumb != null) thumb.Dispose();
+                    return;
+                }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!IsDisposed && _reviewStrip != null && _reviewStrip.Visible
+                            && string.Equals(_lastSavedPath, capturedPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _reviewStrip.SetThumbnail(thumb);
+                        }
+                        else if (thumb != null)
+                        {
+                            thumb.Dispose();
+                        }
+                    }));
+                }
+                catch
+                {
+                    if (thumb != null) thumb.Dispose();
+                }
+            });
+        }
+
+        private void BeginRecaptureForDevice(string device)
+        {
+            if (string.IsNullOrWhiteSpace(device) || !ScreenshotAvailable)
+                return;
+            if (_reviewStrip != null && _reviewStrip.Visible)
+                _reviewStrip.Dismiss();
+            _recaptureModeActive = true;
+            OnDeviceRowActivated(device);
+            if (_stateMachine != null && _stateMachine.State == PanelState.Waiting)
+                ShowFeedback("重截「" + device + "」，原图保留至新图保存成功", false);
+            else
+                _recaptureModeActive = false;
+        }
+
+        private void OpenSavedImageFile(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            {
+                ShowFeedback("截图文件不存在或已移动", true);
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = filePath,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                ShowFeedback("无法打开截图：" + ex.Message, true);
+            }
+        }
+
         private void OnStateChanged()
         {
             RefreshStateVisuals();
@@ -4349,6 +4490,8 @@ namespace InspectionWidget
                 }
 
                 _saveInFlight = false;
+                bool wasRecapture = _recaptureModeActive;
+                _recaptureModeActive = false;
                 if (completesCapture && _stateMachine.CompleteCapture())
                     OnStateChanged(); // 回 Idle → 集中点停钩（幂等）
 
@@ -4359,6 +4502,12 @@ namespace InspectionWidget
                 ApplyHeightAnchored();
 
                 string fileName = Path.GetFileName(result.FullPath);
+                if (request != null && !string.IsNullOrEmpty(request.Device))
+                {
+                    _lastSavedDevice = request.Device;
+                    _lastSavedPath = result.FullPath;
+                    ShowReviewStripAsync(request.Device, result.FullPath, result.UsedFallback);
+                }
                 string unresolvedProgressErr = !string.IsNullOrEmpty(progressErr)
                     ? progressErr
                     : (_session != null && _session.HasProgressError ? _session.ProgressError : null);
@@ -4376,7 +4525,7 @@ namespace InspectionWidget
                 }
                 else
                 {
-                    ShowSuccessFeedback("已保存：" + fileName);
+                    ShowSuccessFeedback((wasRecapture ? "已重截：" : "已保存：") + fileName);
                 }
                 TryMaybeShowCompletionPrompt();
                 return;

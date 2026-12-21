@@ -44,6 +44,7 @@ namespace InspectionWidget.Tests
             HotkeySpecTests.RunAll();
             LayoutMetricsTests.RunAll();
             SettingsPerformanceTests.RunAll();
+            CaptureTransactionTests.RunAll();
 
             bool windowsUiSkipped = false;
             if (windowsUiRequested)

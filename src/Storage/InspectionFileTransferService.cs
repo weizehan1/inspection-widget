@@ -296,7 +296,8 @@ namespace InspectionWidget.Storage
                 if (IsReparsePoint(subDir) || IsSameOrSubPath(subDir, destRoot))
                     continue;
                 string dirName = Path.GetFileName(TrimTrailingSeparators(subDir));
-                if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == "..")
+                if (string.IsNullOrEmpty(dirName) || dirName == "." || dirName == ".."
+                    || string.Equals(dirName, CaptureTransactionStore.WithdrawnFolderName, StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 string destSubDir = Path.Combine(destDir, dirName);

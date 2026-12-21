@@ -340,7 +340,7 @@ namespace InspectionWidget.Planning
                 error = "进度快照为空，未恢复。";
                 return false;
             }
-            if (snapshot.SchemaVersion != SnapshotSchemaVersion)
+            if (snapshot.SchemaVersion != SnapshotSchemaVersion && snapshot.SchemaVersion != ProgressMigration.V2SchemaVersion)
             {
                 error = "进度快照版本不受支持（" + snapshot.SchemaVersion + "），未恢复。";
                 return false;
