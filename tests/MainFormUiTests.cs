@@ -559,7 +559,7 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnClipboardCleared");
                     Assert.Null((string)Field(env.Form, "_copiedCredentialTitle"));
                     Assert.Equal(0, (int)Field(env.Form, "_credentialCountdownSeconds"));
-                    Assert.Equal(Color.White, credBtn.BackColor);
+                    Assert.Equal(UiTheme.EffectiveCardBack.ToArgb(), credBtn.BackColor.ToArgb());
                     Assert.Equal(string.Empty, subLabel.Text);
 
                     Invoke(env.Form, "OnCredentialButtonClicked", credBtn, EventArgs.Empty);
@@ -567,7 +567,7 @@ namespace InspectionWidget.Tests
                     Invoke(env.Form, "OnClipboardClearSkipped");
                     Assert.Null((string)Field(env.Form, "_copiedCredentialTitle"));
                     Assert.Equal(0, (int)Field(env.Form, "_credentialCountdownSeconds"));
-                    Assert.Equal(Color.White, credBtn.BackColor);
+                    Assert.Equal(UiTheme.EffectiveCardBack.ToArgb(), credBtn.BackColor.ToArgb());
                 }
             });
 
